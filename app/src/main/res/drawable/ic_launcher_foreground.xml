@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  View-Once mark: a 3/4 timer ring (the missing quarter = time-limited; the mint dot = where time
+  runs out) around a Wi-Fi signal. Everything sits inside the 66dp adaptive-icon safe zone.
+-->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- timer ring: from 12 o'clock, clockwise 270° to 9 o'clock -->
+    <path
+        android:pathData="M54,32 A22,22 0 1,1 32,54"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeWidth="5.4"
+        android:strokeLineCap="round" />
+    <!-- time-running-out dot -->
+    <path
+        android:fillColor="#FF2EE6B6"
+        android:pathData="M32,54m-4.6,0a4.6,4.6 0,1 1,9.2 0a4.6,4.6 0,1 1,-9.2 0" />
+    <!-- Wi-Fi -->
+    <path
+        android:pathData="M44.95,52.45 A12.8,12.8 0 0,1 63.05,52.45"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeWidth="3.6"
+        android:strokeLineCap="round" />
+    <path
+        android:pathData="M48.70,56.20 A7.5,7.5 0 0,1 59.30,56.20"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeWidth="3.6"
+        android:strokeLineCap="round" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M54,61.5m-3.3,0a3.3,3.3 0,1 1,6.6 0a3.3,3.3 0,1 1,-6.6 0" />
+</vector>

@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Status-bar version of the View-Once mark (white; the system tints it). -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <group
+        android:scaleX="1.55"
+        android:scaleY="1.55"
+        android:pivotX="54"
+        android:pivotY="54">
+        <path android:pathData="M54,32 A22,22 0 1,1 32,54" android:strokeColor="#FFFFFFFF" android:strokeWidth="6" android:strokeLineCap="round" />
+        <path android:fillColor="#FFFFFFFF" android:pathData="M32,54m-5,0a5,5 0,1 1,10 0a5,5 0,1 1,-10 0" />
+        <path android:pathData="M44.95,52.45 A12.8,12.8 0 0,1 63.05,52.45" android:strokeColor="#FFFFFFFF" android:strokeWidth="4.4" android:strokeLineCap="round" />
+        <path android:pathData="M48.70,56.20 A7.5,7.5 0 0,1 59.30,56.20" android:strokeColor="#FFFFFFFF" android:strokeWidth="4.4" android:strokeLineCap="round" />
+        <path android:fillColor="#FFFFFFFF" android:pathData="M54,61.5m-3.8,0a3.8,3.8 0,1 1,7.6 0a3.8,3.8 0,1 1,-7.6 0" />
+    </group>
+</vector>

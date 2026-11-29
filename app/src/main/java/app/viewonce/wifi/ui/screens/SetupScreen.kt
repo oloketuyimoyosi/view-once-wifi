@@ -1,0 +1,371 @@
+package app.viewonce.wifi.ui.screens
+
+import androidx.compose.material.icons.rounded.Usb
+import androidx.compose.material.icons.rounded.Cable
+import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.AutoFixHigh
+import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.Key
+import androidx.compose.material.icons.rounded.NotificationsActive
+import androidx.compose.material.icons.rounded.PhoneAndroid
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Wifi
+import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import app.viewonce.wifi.setup.SetupState
+import app.viewonce.wifi.ui.MainViewModel
+import app.viewonce.wifi.ui.SystemIntents
+import app.viewonce.wifi.ui.components.HeroButton
+import app.viewonce.wifi.ui.components.IconBadge
+import app.viewonce.wifi.ui.components.NumberedStep
+import app.viewonce.wifi.ui.theme.AppTheme
+
+/** One-tap Shizuku setup. Everything automatic except typing the pairing code once. */
+@Composable
+fun SetupScreen(vm: MainViewModel) {
+    val state by vm.setupState.collectAsStateWithLifecycle()
+    val context = LocalContext.current
+    BackHandler { vm.closeSetup() }
+
+    // Open the Wireless debugging screen for the user the first time pairing is needed.
+    var openedWirelessDebugging by rememberSaveable { mutableStateOf(false) }
+    LaunchedEffect(state is SetupState.WaitingForPairingCode) {
+        if (state is SetupState.WaitingForPairingCode && !openedWirelessDebugging) {
+            openedWirelessDebugging = true
+            SystemIntents.openWirelessDebugging(context)
+        }
+    }
+
+    Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding().imePadding()) {
+        Row(Modifier.fillMaxWidth().padding(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            IconButton(onClick = vm::closeSetup) { Icon(Icons.AutoMirrored.Rounded.ArrowBack, "Back") }
+            Text("Set up Shizuku", style = MaterialTheme.typography.titleLarge)
+        }
+        Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(horizontal = 24.dp)) {
+            AnimatedContent(state, transitionSpec = { fadeIn() togetherWith fadeOut() }, label = "setup") { s ->
+                when (s) {
+                    SetupState.Idle -> Intro()
+                    is SetupState.Working -> Working(s.step)
+                    SetupState.NeedsDeveloperOptions -> Blocker(
+                        Icons.Rounded.PhoneAndroid, "Turn on Developer options",
+                        "Open About phone and tap “MIUI version” (or “Build number”) 7 times until it says you're a developer. Then come back.",
+                        "Open About phone",
+                    ) { SystemIntents.openAboutPhone(context) }
+                    SetupState.NeedsShizukuApp -> Blocker(
+                        Icons.Rounded.Download, "Install Shizuku (free)",
+                        "Shizuku is the small free app that gives View-Once Wi-Fi permission to control your hotspot, without root.",
+                        "Get Shizuku",
+                    ) { SystemIntents.openShizuku(context) }
+                    SetupState.NeedsWifi -> NoWifiOptions(onWifi = { SystemIntents.openWifiSettings(context) })
+                    is SetupState.WaitingForPairingCode -> Pairing(s, onOpen = { SystemIntents.openWirelessDebugging(context) }, onCode = vm::submitPairingCode)
+                    is SetupState.Done -> Finished(s.message)
+                    is SetupState.Failed -> Problem(s.message)
+                }
+            }
+            Spacer(Modifier.height(16.dp))
+        }
+        Column(Modifier.padding(horizontal = 20.dp, vertical = 14.dp)) {
+            when (state) {
+                SetupState.Idle -> HeroButton("SET UP AUTOMATICALLY", Icons.Rounded.AutoFixHigh, onClick = vm::runSetup)
+                is SetupState.Done -> HeroButton("CONTINUE", Icons.Rounded.CheckCircle, onClick = vm::closeSetup)
+                is SetupState.Working, is SetupState.WaitingForPairingCode ->
+                    TextButton(onClick = vm::cancelSetup, modifier = Modifier.fillMaxWidth()) { Text("Cancel") }
+                else -> HeroButton("TRY AGAIN", Icons.Rounded.Refresh, onClick = vm::runSetup)
+            }
+        }
+    }
+}
+
+@Composable
+private fun Intro() {
+    Column {
+        Spacer(Modifier.height(12.dp))
+        Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+            IconBadge(Icons.Rounded.AutoFixHigh, size = 96.dp)
+        }
+        Spacer(Modifier.height(20.dp))
+        Text("One tap, and we do the rest", style = MaterialTheme.typography.headlineMedium, textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth())
+        Spacer(Modifier.height(8.dp))
+        Text(
+            "We connect to your phone's Wireless debugging, start Shizuku and give View-Once Wi-Fi access. The only thing you do is type a 6-digit code once.",
+            style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center,
+            modifier = Modifier.fillMaxWidth(),
+        )
+        Spacer(Modifier.height(24.dp))
+        CheckRow(Icons.Rounded.PhoneAndroid, "Developer options on", "We'll show you how if not")
+        CheckRow(Icons.Rounded.Wifi, "Connected to Wi-Fi", "Needed once for Wireless debugging")
+        CheckRow(Icons.Rounded.Key, "Type the pairing code once", "After a restart, Shizuku comes back on its own")
+    }
+}
+
+@Composable
+private fun CheckRow(icon: ImageVector, title: String, body: String) {
+    Row(Modifier.fillMaxWidth().padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+        IconBadge(icon, size = 40.dp)
+        Spacer(Modifier.width(14.dp))
+        Column {
+            Text(title, style = MaterialTheme.typography.titleSmall)
+            Text(body, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+    }
+}
+
+@Composable
+private fun Working(step: String) {
+    Column(Modifier.fillMaxWidth().padding(top = 48.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+        CircularProgressIndicator(Modifier.size(56.dp), strokeWidth = 5.dp)
+        Spacer(Modifier.height(24.dp))
+        Text("$step…", style = MaterialTheme.typography.titleLarge, textAlign = TextAlign.Center)
+        Spacer(Modifier.height(8.dp))
+        Text("This takes a few seconds.", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+}
+
+@Composable
+private fun Blocker(icon: ImageVector, title: String, body: String, action: String, onAction: () -> Unit) {
+    Column(Modifier.fillMaxWidth().padding(top = 24.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+        IconBadge(icon, tint = AppTheme.extra.warning, size = 88.dp)
+        Spacer(Modifier.height(20.dp))
+        Text(title, style = MaterialTheme.typography.headlineSmall, textAlign = TextAlign.Center)
+        Spacer(Modifier.height(8.dp))
+        Text(body, style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center)
+        Spacer(Modifier.height(20.dp))
+        OutlinedButton(onClick = onAction, shape = RoundedCornerShape(16.dp)) { Text(action) }
+        Spacer(Modifier.height(8.dp))
+        Text("Then tap Try again below.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+}
+
+@Composable
+private fun Pairing(s: SetupState.WaitingForPairingCode, onOpen: () -> Unit, onCode: (String) -> Unit) {
+    var code by rememberSaveable { mutableStateOf("") }
+    Column {
+        Text("Pair once with a code", style = MaterialTheme.typography.headlineSmall)
+        Spacer(Modifier.height(6.dp))
+        Text(
+            "We opened Developer options for you. Do these steps there:",
+            style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Spacer(Modifier.height(20.dp))
+        Column(verticalArrangement = Arrangement.spacedBy(18.dp)) {
+            NumberedStep(1, "Tap “Wireless debugging” and switch it on.") {
+                OutlinedButton(onClick = onOpen, shape = RoundedCornerShape(14.dp)) { Text("Open Wireless debugging") }
+            }
+            NumberedStep(2, "Tap “Pair device with pairing code”. A box with a 6-digit code appears. Keep it open.")
+            NumberedStep(3, "Pull down your notifications and type the code into “Enter the Wireless debugging code” from View-Once Wi-Fi.") {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Rounded.NotificationsActive, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("No need to come back here: it pairs from the notification.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+        }
+        Spacer(Modifier.height(18.dp))
+        Surface(shape = RoundedCornerShape(16.dp), color = MaterialTheme.colorScheme.surfaceContainerHigh, modifier = Modifier.fillMaxWidth()) {
+            Row(Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
+                Box(
+                    Modifier.size(10.dp).clip(CircleShape)
+                        .background(if (s.portFound) AppTheme.extra.success else MaterialTheme.colorScheme.outline)
+                )
+                Spacer(Modifier.width(10.dp))
+                Text(
+                    if (s.portFound) "Pairing box found. Enter the code now." else "Waiting for the “Pair device with pairing code” box…",
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+            }
+        }
+        s.error?.let {
+            Spacer(Modifier.height(10.dp))
+            Surface(shape = RoundedCornerShape(14.dp), color = MaterialTheme.colorScheme.errorContainer, modifier = Modifier.fillMaxWidth()) {
+                Text(it, Modifier.padding(12.dp), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onErrorContainer)
+            }
+        }
+        Spacer(Modifier.height(18.dp))
+        Text("Or type it here (handy in split screen):", style = MaterialTheme.typography.labelLarge)
+        Spacer(Modifier.height(6.dp))
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            OutlinedTextField(
+                value = code,
+                onValueChange = { code = it.filter(Char::isDigit).take(6) },
+                placeholder = { Text("123456") },
+                singleLine = true,
+                textStyle = MaterialTheme.typography.titleLarge.copy(fontFamily = FontFamily.Monospace, letterSpacing = 6.sp),
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword, imeAction = ImeAction.Done),
+                keyboardActions = KeyboardActions(onDone = { onCode(code) }),
+                modifier = Modifier.weight(1f),
+                shape = RoundedCornerShape(14.dp),
+            )
+            Spacer(Modifier.width(10.dp))
+            Button(onClick = { onCode(code) }, enabled = code.length == 6, shape = RoundedCornerShape(14.dp), modifier = Modifier.height(56.dp)) {
+                Text("Pair")
+            }
+        }
+    }
+}
+
+@Composable
+private fun Finished(message: String) {
+    Column(Modifier.fillMaxWidth().padding(top = 40.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+        IconBadge(Icons.Rounded.CheckCircle, tint = AppTheme.extra.success, size = 104.dp)
+        Spacer(Modifier.height(20.dp))
+        Text("You're all set", style = MaterialTheme.typography.headlineMedium)
+        Spacer(Modifier.height(8.dp))
+        Text(message, style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center)
+        Spacer(Modifier.height(12.dp))
+        Text(
+            "Shizuku now works on mobile data until your phone restarts. After a restart it comes back by itself the next time you're on any Wi-Fi.",
+            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center,
+        )
+        Spacer(Modifier.height(20.dp))
+        KeepAliveTip()
+    }
+}
+
+/** Stop the phone's battery manager (MIUI, HyperOS, HiOS…) from closing Shizuku in the background. */
+@Composable
+fun KeepAliveTip() {
+    val context = LocalContext.current
+    Surface(shape = RoundedCornerShape(20.dp), color = MaterialTheme.colorScheme.surfaceContainerHigh, modifier = Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(16.dp)) {
+            Text("Keep Shizuku running", style = MaterialTheme.typography.titleSmall)
+            Spacer(Modifier.height(4.dp))
+            Text(
+                "In Shizuku's App info: turn Autostart on and set Battery saver to “No restrictions”. Then it only stops when the phone restarts.",
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Spacer(Modifier.height(10.dp))
+            OutlinedButton(onClick = { SystemIntents.openShizukuAppInfo(context) }, shape = RoundedCornerShape(14.dp)) {
+                Text("Open Shizuku's App info")
+            }
+        }
+    }
+}
+
+/** Every way through the "needs Wi-Fi" step, from easiest to most hands-on. */
+@Composable
+private fun NoWifiOptions(onWifi: () -> Unit) {
+    Column {
+        Spacer(Modifier.height(8.dp))
+        Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+            IconBadge(Icons.Rounded.Wifi, tint = AppTheme.extra.warning, size = 88.dp)
+        }
+        Spacer(Modifier.height(16.dp))
+        Text("Join any Wi-Fi for a few seconds", style = MaterialTheme.typography.headlineSmall, textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth())
+        Spacer(Modifier.height(8.dp))
+        Text(
+            "Android only starts Shizuku over Wi-Fi. It's needed for about 10 seconds, only after a restart. After that, everything works on mobile data.",
+            style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center,
+        )
+        Spacer(Modifier.height(18.dp))
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            WayRow(Icons.Rounded.PhoneAndroid, "A friend's hotspot", "Ask anyone nearby to turn on their hotspot for 10 seconds. It doesn't need internet.")
+            WayRow(Icons.Rounded.Wifi, "Any Wi-Fi at all", "Home, school, office, even an old router with no internet or SIM.")
+            WayRow(Icons.Rounded.Usb, "A computer + USB cable", "Run tools/start-shizuku-from-pc on any PC. No Wi-Fi needed.")
+            WayRow(Icons.Rounded.Cable, "Another Android phone", "With a USB OTG cable and a free ADB app (e.g. Bugjaeger), it acts like the PC.")
+        }
+        Spacer(Modifier.height(16.dp))
+        OutlinedButton(onClick = onWifi, shape = RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth()) {
+            Text("Open Wi-Fi settings")
+        }
+        Spacer(Modifier.height(6.dp))
+        Text(
+            "Once you're connected, tap Try again. Or just close this: it restarts by itself the next time you're on Wi-Fi.",
+            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center,
+            modifier = Modifier.fillMaxWidth(),
+        )
+    }
+}
+
+@Composable
+private fun WayRow(icon: ImageVector, title: String, body: String) {
+    Surface(shape = RoundedCornerShape(18.dp), color = MaterialTheme.colorScheme.surface, modifier = Modifier.fillMaxWidth()) {
+        Row(Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
+            IconBadge(icon, size = 40.dp)
+            Spacer(Modifier.width(12.dp))
+            Column {
+                Text(title, style = MaterialTheme.typography.titleSmall)
+                Text(body, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
+    }
+}
+
+@Composable
+private fun Problem(message: String) {
+    Column(Modifier.fillMaxWidth().padding(top = 32.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+        IconBadge(Icons.Rounded.ErrorOutline, tint = AppTheme.extra.danger, size = 88.dp)
+        Spacer(Modifier.height(20.dp))
+        Text("Not quite", style = MaterialTheme.typography.headlineSmall)
+        Spacer(Modifier.height(8.dp))
+        Text(message, style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center)
+    }
+}
+
+/** Small banner for the Ready screen when Shizuku has stopped (e.g. after a reboot). */
+@Composable
+fun ShizukuStoppedBanner(onStart: () -> Unit) {
+    Surface(shape = RoundedCornerShape(20.dp), color = AppTheme.extra.warning.copy(alpha = 0.14f), modifier = Modifier.fillMaxWidth()) {
+        Row(Modifier.padding(start = 16.dp, end = 8.dp, top = 10.dp, bottom = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text("Shizuku isn't running", style = MaterialTheme.typography.titleSmall)
+                Text("Needed for full control. One tap starts it.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            Button(onClick = onStart, shape = RoundedCornerShape(14.dp)) { Text("Start Shizuku") }
+        }
+    }
+}

@@ -1,0 +1,45 @@
+package app.viewonce.wifi.hotspot
+
+/** Security types mirror android.net.wifi.SoftApConfiguration.SECURITY_TYPE_* values. */
+enum class Security(val androidValue: Int, val qrType: String, val label: String) {
+    OPEN(0, "nopass", "Open"),
+    WPA2(1, "WPA", "WPA2"),
+    WPA3_TRANSITION(2, "WPA", "WPA2/WPA3"),
+    WPA3(3, "WPA", "WPA3");
+
+    companion object {
+        fun fromAndroid(value: Int): Security = entries.firstOrNull { it.androidValue == value } ?: WPA2
+        fun fromName(name: String?): Security = entries.firstOrNull { it.name == name } ?: WPA2
+    }
+}
+
+data class HotspotConfig(
+    val ssid: String,
+    val passphrase: String?,
+    val security: Security = Security.WPA2,
+    /** 0 = no limit (system default). */
+    val maxClients: Int = 0,
+    val blockedMacs: Set<String> = emptySet(),
+) {
+    override fun toString(): String =
+        "HotspotConfig(ssid=$ssid, passphrase=${if (passphrase == null) "none" else "***"}, " +
+            "security=$security, maxClients=$maxClients, blocked=${blockedMacs.size})"
+}
+
+data class Client(
+    val mac: String,
+    val name: String? = null,
+    val ip: String? = null,
+)
+
+enum class Capability {
+    SET_CONFIG,
+    READ_CONFIG,
+    MAX_CLIENTS,
+    BLOCK_CLIENT,
+    LIST_CLIENTS,
+    PER_CLIENT_BYTES,
+    START_STOP,
+}
+
+fun normalizeMac(mac: String): String = mac.trim().lowercase()

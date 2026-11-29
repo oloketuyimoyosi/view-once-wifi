@@ -1,0 +1,379 @@
+package app.viewonce.wifi.hotspot.shizuku
+
+import android.content.ComponentName
+import android.content.ServiceConnection
+import android.content.pm.PackageManager
+import android.os.IBinder
+import android.util.Log
+import app.viewonce.wifi.BuildConfig
+import app.viewonce.wifi.hotspot.BackendException
+import app.viewonce.wifi.hotspot.Capability
+import app.viewonce.wifi.hotspot.Client
+import app.viewonce.wifi.hotspot.HotspotBackend
+import app.viewonce.wifi.hotspot.HotspotConfig
+import app.viewonce.wifi.hotspot.Security
+import app.viewonce.wifi.hotspot.normalizeMac
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.launch
+import android.os.Build
+import org.lsposed.hiddenapibypass.HiddenApiBypass
+import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
+import org.json.JSONArray
+import org.json.JSONObject
+import rikka.shizuku.Shizuku
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
+
+enum class ShizukuStatus { NOT_INSTALLED_OR_STOPPED, NEEDS_PERMISSION, TOO_OLD, READY }
+
+/**
+ * Backend A. Binder route (IWifiManager / ITetheringConnector inside a Shizuku UserService) with a
+ * shell route (`cmd wifi`) as fallback for start/stop.
+ */
+class ShizukuBackend(private val context: android.content.Context) : HotspotBackend {
+    private val packageName: String = context.packageName
+    override val id = ID
+    override val displayName = "Shizuku"
+
+    private val bindMutex = Mutex()
+    @Volatile private var service: IPrivilegedService? = null
+    @Volatile private var lastApplied: HotspotConfig? = null
+    @Volatile private var iface: String? = null
+    @Volatile var lastWarning: String? = null
+        private set
+
+    private val args by lazy {
+        Shizuku.UserServiceArgs(ComponentName(packageName, PrivilegedService::class.java.name))
+            .daemon(false)
+            .processNameSuffix("priv")
+            .debuggable(false)
+            .version(BuildConfig.VERSION_CODE)
+    }
+
+    /** Waiters for the helper binder; resumed by the single [connection]. */
+    private val waiters = mutableListOf<kotlinx.coroutines.CancellableContinuation<IPrivilegedService>>()
+    @Volatile private var bindRequested = false
+
+    private val connection = object : ServiceConnection {
+        override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
+            Log.i(TAG, "helper connected: binder=${binder != null}")
+            val s = binder?.takeIf { it.pingBinder() }?.let { IPrivilegedService.Stub.asInterface(it) }
+            service = s
+            val pending = synchronized(waiters) { waiters.toList().also { waiters.clear() } }
+            pending.forEach { c ->
+                if (!c.isActive) return@forEach
+                if (s != null) c.resume(s) else c.resumeWithException(BackendException("Shizuku returned an empty helper binder"))
+            }
+        }
+        override fun onServiceDisconnected(name: ComponentName?) {
+            Log.w(TAG, "helper disconnected")
+            service = null
+            bindRequested = false
+        }
+    }
+
+    fun status(): ShizukuStatus = try {
+        when {
+            !Shizuku.pingBinder() -> ShizukuStatus.NOT_INSTALLED_OR_STOPPED
+            Shizuku.isPreV11() -> ShizukuStatus.TOO_OLD
+            Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED -> ShizukuStatus.NEEDS_PERMISSION
+            else -> ShizukuStatus.READY
+        }
+    } catch (t: Throwable) {
+        ShizukuStatus.NOT_INSTALLED_OR_STOPPED
+    }
+
+    fun requestPermission(requestCode: Int) {
+        runCatching { Shizuku.requestPermission(requestCode) }
+    }
+
+    override suspend fun isAvailable() = status() == ShizukuStatus.READY
+
+    override suspend fun capabilities(): Set<Capability> {
+        if (!isAvailable()) return emptySet()
+        // Static: probing here would cost a full helper round-trip on every call.
+        return setOf(
+            Capability.SET_CONFIG, Capability.READ_CONFIG, Capability.MAX_CLIENTS,
+            Capability.BLOCK_CLIENT, Capability.LIST_CLIENTS, Capability.START_STOP,
+        )
+    }
+
+    private suspend fun svc(): IPrivilegedService = bindMutex.withLock {
+        service?.takeIf { it.asBinder().pingBinder() }?.let { return it }
+        when (status()) {
+            ShizukuStatus.NOT_INSTALLED_OR_STOPPED -> throw BackendException("Shizuku isn't running. Open Shizuku and tap Start.")
+            ShizukuStatus.NEEDS_PERMISSION -> throw BackendException("View-Once Wi-Fi doesn't have Shizuku access yet.")
+            ShizukuStatus.TOO_OLD -> throw BackendException("Shizuku is too old. Please update it.")
+            ShizukuStatus.READY -> Unit
+        }
+        try {
+            withTimeout(BIND_TIMEOUT_MS) {
+                suspendCancellableCoroutine { cont ->
+                    synchronized(waiters) { waiters += cont }
+                    cont.invokeOnCancellation { synchronized(waiters) { waiters.remove(cont) } }
+                    if (!bindRequested) {
+                        bindRequested = true
+                        Log.i(TAG, "binding helper (uid service ${args.hashCode()})")
+                        try {
+                            Shizuku.bindUserService(args, connection)
+                        } catch (t: Throwable) {
+                            bindRequested = false
+                            Log.e(TAG, "bindUserService threw", t)
+                            synchronized(waiters) { waiters.remove(cont) }
+                            if (cont.isActive) cont.resumeWithException(BackendException("Shizuku refused to start the helper: ${t.message}", t))
+                        }
+                    }
+                }
+            }
+        } catch (t: kotlinx.coroutines.TimeoutCancellationException) {
+            // Not a real cancellation: surface it as a normal, user-visible error.
+            bindRequested = false
+            runCatching { Shizuku.unbindUserService(args, connection, true) }
+            Log.e(TAG, "helper didn't connect within ${BIND_TIMEOUT_MS}ms")
+            throw BackendException("Shizuku didn't start its helper in time. Open Shizuku, check it says “running”, then try again.")
+        }
+    }
+
+    @Volatile private var direct: DirectOps? = null
+    /** Set true to force the UserService helper route (kept as a fallback for devices where the direct route is refused). */
+    @Volatile var useHelper = false
+
+    /** Privileged operations: direct route by default, helper only if forced. */
+    private suspend fun ops(): PrivOps {
+        if (useHelper) return HelperOps(svc())
+        when (status()) {
+            ShizukuStatus.NOT_INSTALLED_OR_STOPPED -> throw BackendException("Shizuku isn't running. Open Shizuku and tap Start.")
+            ShizukuStatus.NEEDS_PERMISSION -> throw BackendException("View-Once Wi-Fi doesn't have Shizuku access yet.")
+            ShizukuStatus.TOO_OLD -> throw BackendException("Shizuku is too old. Please update it.")
+            ShizukuStatus.READY -> Unit
+        }
+        return direct ?: DirectOps().also { direct = it; Log.i(TAG, "using ${it.route}") }
+    }
+
+    private suspend fun exec(cmd: String): Pair<String, Int> = withContext(Dispatchers.IO) {
+        ShellParsers.splitExit(ops().exec(cmd))
+    }
+
+    override suspend fun readConfig(): HotspotConfig? = withContext(Dispatchers.IO) {
+        val raw = ops().readSoftApConfig()
+        if (raw.startsWith("error:")) {
+            Log.w(TAG, "readConfig: $raw"); return@withContext null
+        }
+        val j = JSONObject(raw)
+        val blocked = j.optJSONArray("blocked") ?: JSONArray()
+        HotspotConfig(
+            ssid = j.getString("ssid"),
+            passphrase = if (j.isNull("passphrase")) null else j.getString("passphrase"),
+            security = Security.fromAndroid(j.optInt("security", 1)),
+            maxClients = j.optInt("maxClients", 0),
+            blockedMacs = (0 until blocked.length()).map { normalizeMac(blocked.getString(it)) }.toSet(),
+        ).takeIf { it.ssid.isNotEmpty() }
+    }
+
+    override suspend fun applyConfig(config: HotspotConfig) = withContext(Dispatchers.IO) {
+        val json = JSONObject()
+            .put("ssid", config.ssid)
+            .put("passphrase", config.passphrase ?: JSONObject.NULL)
+            .put("security", config.security.androidValue)
+            .put("maxClients", config.maxClients)
+            .put("blocked", JSONArray(config.blockedMacs.toList()))
+        val err = ops().applySoftApConfig(json.toString())
+        if (err.isNotEmpty()) throw BackendException("Couldn't change hotspot settings: $err")
+        lastApplied = config
+    }
+
+    override suspend fun startHotspot() = withContext(Dispatchers.IO) {
+        val before = interfaces()
+        // Restart so the new SSID/password take effect and every old client is dropped.
+        runCatching { ops().stopTethering() }
+        delay(1_200)
+        val err = ops().startTethering()
+        if (err.isNotEmpty()) {
+            Log.w(TAG, "binder startTethering failed: $err; trying cmd wifi")
+            val cfg = lastApplied ?: throw BackendException("Hotspot start failed: $err")
+            val sec = when (cfg.security) {
+                Security.OPEN -> "open"; Security.WPA3 -> "wpa3"; else -> "wpa2"
+            }
+            val pass = cfg.passphrase?.let { " " + ShellParsers.shellQuote(it) } ?: ""
+            val (out, code) = exec("cmd wifi start-softap ${ShellParsers.shellQuote(cfg.ssid)} $sec$pass")
+            if (code != 0) throw BackendException("Hotspot start failed: $err / $out")
+            lastWarning = "Started via `cmd wifi` fallback: guests may not get internet on this device."
+        }
+        iface = detectInterface(before)
+        bytesSourceLogged = false
+    }
+
+    override suspend fun stopHotspot() = withContext(Dispatchers.IO) {
+        val err = ops().stopTethering()
+        if (err.isNotEmpty()) exec("cmd wifi stop-softap")
+        Unit
+    }
+
+    private suspend fun interfaces(): Set<String> =
+        runCatching { exec("ls /sys/class/net").first.lines().map { it.trim() }.filter { it.isNotEmpty() }.toSet() }
+            .getOrDefault(emptySet())
+
+    private suspend fun detectInterface(before: Set<String>): String? {
+        repeat(10) {
+            val addrs = ShellParsers.parseIpv4Addrs(exec("ip -4 -o addr show").first)
+            ShellParsers.pickHotspotInterface(addrs, before)?.let { found ->
+                Log.i(TAG, "hotspot interface = $found"); return found
+            }
+            delay(700)
+        }
+        return null
+    }
+
+    private suspend fun currentIface(): String? {
+        iface?.let { return it }
+        val viaShell = runCatching { ShellParsers.parseIpv4Addrs(exec("ip -4 -o addr show").first) }
+            .onFailure { Log.w(TAG, "ip addr via Shizuku failed", it) }
+            .getOrDefault(emptyList())
+        // Fallback that needs no shell: the app process can enumerate interfaces itself.
+        val addrs = viaShell.ifEmpty { javaIpv4Addrs() }
+        return ShellParsers.pickHotspotInterface(addrs).also {
+            iface = it
+            Log.i(TAG, "hotspot interface = $it (from ${if (viaShell.isEmpty()) "java" else "shell"}: ${addrs.map { a -> a.iface + "=" + a.ip }})")
+        }
+    }
+
+    private fun javaIpv4Addrs(): List<ShellParsers.Ipv4Addr> = runCatching {
+        java.net.NetworkInterface.getNetworkInterfaces().toList().flatMap { ni ->
+            ni.interfaceAddresses.mapNotNull { ia ->
+                (ia.address as? java.net.Inet4Address)?.let {
+                    ShellParsers.Ipv4Addr(ni.name, it.hostAddress ?: "", ia.networkPrefixLength.toInt())
+                }
+            }
+        }
+    }.onFailure { Log.w(TAG, "NetworkInterface enumeration failed", it) }.getOrDefault(emptyList())
+
+    /**
+     * Primary: the Wi-Fi framework's own client list (SoftApCallback, same as the Settings hotspot
+     * screen). Fallback: polling the kernel neighbour table, which is unreliable on some OEMs.
+     */
+    override fun connectedClients(): Flow<List<Client>> = kotlinx.coroutines.flow.callbackFlow {
+        // Device names come from a second source (tethering/DHCP); merge them into every emission.
+        var names: Map<String, String> = emptyMap()
+        var lastMacs: List<String>? = null
+        fun emit(macs: List<String>) {
+            lastMacs = macs
+            val blocked = lastApplied?.blockedMacs ?: emptySet()
+            trySend(macs.filter { it !in blocked }.map { Client(mac = it, name = prettyHostname(names[it])) })
+        }
+
+        val unregisterNames = runCatching {
+            TetheredClientWatcher(context).register { n ->
+                names = n
+                lastMacs?.let { emit(it) }
+            }
+        }.onFailure { Log.w(TAG, "device names unavailable (tethering callback)", it) }.getOrNull()
+
+        val unregister = runCatching {
+            SoftApClientWatcher(context).register { macs -> emit(macs) }
+        }.onFailure { Log.w(TAG, "SoftApCallback unavailable, falling back to ip neigh", it) }.getOrNull()
+
+        val poller = if (unregister == null) launch(Dispatchers.IO) {
+            while (true) {
+                runCatching { pollClients() }.onSuccess { list -> emit(list.map { it.mac }) }
+                    .onFailure { Log.w(TAG, "pollClients failed", it) }
+                delay(2_000)
+            }
+        } else null
+        awaitClose { unregister?.invoke(); unregisterNames?.invoke(); poller?.cancel() }
+    }
+
+    private suspend fun pollClients(): List<Client> {
+        val dev = currentIface() ?: return emptyList()
+        val neigh = ShellParsers.parseIpNeigh(exec("ip neigh show dev $dev").first)
+        val stale = neigh.filter { !ShellParsers.isPresent(it.state) && it.state == "STALE" }
+        val alive = mutableSetOf<String>()
+        if (stale.isNotEmpty()) {
+            // A STALE entry may be a sleeping phone or one that left: ping to confirm.
+            val script = stale.joinToString("; ") { n ->
+                "ping -c 1 -W 1 ${n.ip} >/dev/null 2>&1 && echo ${n.ip}"
+            }
+            alive += exec(script).first.lines().map { it.trim() }
+        }
+        val blocked = lastApplied?.blockedMacs ?: emptySet()
+        return neigh.filter { ShellParsers.isPresent(it.state) || it.ip in alive }
+            .filter { it.mac !in blocked }
+            .distinctBy { it.mac }
+            .map { Client(mac = it.mac, name = null, ip = it.ip) }
+    }
+
+    override suspend fun blockClient(mac: String) {
+        val cfg = lastApplied ?: throw BackendException("No active temporary config")
+        applyConfig(cfg.copy(blockedMacs = cfg.blockedMacs + normalizeMac(mac)))
+        // Belt and braces: drop the neighbour entry so the kicked device can't keep a stale route.
+        runCatching { currentIface()?.let { exec("ip neigh flush dev $it lladdr $mac") } }
+    }
+
+    @Volatile private var bytesSourceLogged = false
+
+    /**
+     * rx+tx on the hotspot interface. Tries sysfs through Shizuku first, then Android's own
+     * per-interface counters (TrafficStats.getRxBytes(iface), a hidden but app-callable API backed
+     * by the network stack), so data still shows if the shell route is refused.
+     */
+    override suspend fun interfaceBytes(): Long? = withContext(Dispatchers.IO) {
+        val dev = currentIface() ?: run {
+            if (!bytesSourceLogged) { Log.w(TAG, "no hotspot interface found; data can't be measured"); bytesSourceLogged = true }
+            return@withContext null
+        }
+        val viaShell = runCatching {
+            val (out, code) = exec("cat /sys/class/net/$dev/statistics/rx_bytes /sys/class/net/$dev/statistics/tx_bytes")
+            if (code != 0) error("exit $code: ${out.take(120)}")
+            ShellParsers.sumCounters(out)
+        }.onFailure { if (!bytesSourceLogged) Log.w(TAG, "sysfs counters via Shizuku failed", it) }.getOrNull()
+        val result = viaShell ?: trafficStatsBytes(dev)
+        if (!bytesSourceLogged) {
+            Log.i(TAG, "data source for $dev: ${if (viaShell != null) "sysfs" else if (result != null) "TrafficStats" else "none"} = $result")
+            bytesSourceLogged = true
+        }
+        result
+    }
+
+    private fun trafficStatsBytes(dev: String): Long? = runCatching {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) runCatching { HiddenApiBypass.addHiddenApiExemptions("") }
+        val cls = android.net.TrafficStats::class.java
+        val rx = cls.getMethod("getRxBytes", String::class.java).invoke(null, dev) as Long
+        val tx = cls.getMethod("getTxBytes", String::class.java).invoke(null, dev) as Long
+        if (rx < 0 || tx < 0) null else rx + tx
+    }.onFailure { Log.w(TAG, "TrafficStats fallback failed", it) }.getOrNull()
+
+    override suspend fun perClientBytes(): Map<String, Long>? = null
+
+    /** Grants this app a runtime/development permission using Shizuku's shell identity. */
+    suspend fun grantSelf(permission: String) {
+        val (out, code) = exec("pm grant $packageName $permission")
+        if (code != 0) throw BackendException("pm grant failed: ${out.take(200)}")
+    }
+
+    suspend fun diagnostics(): String = withContext(Dispatchers.IO) {
+        buildString {
+            appendLine("route=" + runCatching { ops().route }.getOrElse { it.message })
+            appendLine("uid=" + runCatching { ops().uid() }.getOrElse { "n/a (${it.message})" })
+            appendLine("readSoftApConfig=" + runCatching { ops().readSoftApConfig().take(200) }.getOrElse { it.message })
+            appendLine("iface=" + runCatching { currentIface() }.getOrNull())
+            appendLine("--- ip -4 -o addr ---")
+            appendLine(runCatching { exec("ip -4 -o addr show").first }.getOrDefault(""))
+            appendLine("--- cmd wifi help (softap) ---")
+            appendLine(runCatching { exec("cmd wifi help | grep -i -A2 softap").first }.getOrDefault(""))
+        }
+    }
+
+    companion object {
+        const val ID = "shizuku"
+        private const val TAG = "ViewOnce/Shizuku"
+        private const val BIND_TIMEOUT_MS = 25_000L
+    }
+}

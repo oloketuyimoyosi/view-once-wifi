@@ -1,0 +1,312 @@
+package app.viewonce.wifi.setup
+
+import android.Manifest
+import android.annotation.SuppressLint
+import android.app.PendingIntent
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.os.Build
+import android.provider.Settings
+import android.util.Log
+import androidx.core.app.NotificationCompat
+import androidx.core.app.NotificationManagerCompat
+import androidx.core.app.RemoteInput
+import app.viewonce.wifi.R
+import app.viewonce.wifi.graph
+import app.viewonce.wifi.service.Notifications
+import app.viewonce.wifi.ui.SystemIntents
+import io.github.muntashirakon.adb.AdbPairingRequiredException
+import io.github.muntashirakon.adb.android.AdbMdns
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import rikka.shizuku.Shizuku
+
+sealed interface SetupState {
+    data object Idle : SetupState
+    data class Working(val step: String) : SetupState
+    data object NeedsDeveloperOptions : SetupState
+    data object NeedsShizukuApp : SetupState
+    data object NeedsWifi : SetupState
+    /** One-time pairing. [portFound]: the "Pair with code" dialog is open and was found. */
+    data class WaitingForPairingCode(val portFound: Boolean, val error: String? = null) : SetupState
+    data class Done(val message: String) : SetupState
+    data class Failed(val message: String) : SetupState
+}
+
+/**
+ * One-tap Shizuku setup. Pairs this app with the phone's own Wireless debugging (once), connects,
+ * grants itself WRITE_SECURE_SETTINGS so later it can switch Wireless debugging on by itself, and
+ * runs Shizuku's start command. After that, restarting Shizuku (e.g. after a reboot) needs no code.
+ */
+class ShizukuAutoSetup(private val context: Context, private val scope: CoroutineScope) {
+    private val _state = MutableStateFlow<SetupState>(SetupState.Idle)
+    val state: StateFlow<SetupState> = _state.asStateFlow()
+
+    private var job: Job? = null
+    private var mdns: AdbMdns? = null
+    @Volatile private var pairingPort = -1
+    private val codes = Channel<String>(Channel.CONFLATED)
+
+    val isRunning get() = job?.isActive == true
+
+    fun start() {
+        if (isRunning) return
+        job = scope.launch(Dispatchers.IO) {
+            try {
+                run()
+            } catch (c: CancellationException) {
+                throw c
+            } catch (t: Throwable) {
+                Log.w(TAG, "setup failed", t)
+                _state.value = SetupState.Failed(friendly(t))
+            } finally {
+                stopMdns()
+                PairingNotification.cancel(context)
+            }
+        }
+    }
+
+    fun cancel() {
+        job?.cancel()
+        _state.value = SetupState.Idle
+    }
+
+    fun reset() { if (!isRunning) _state.value = SetupState.Idle }
+
+    fun submitCode(raw: String) {
+        val code = raw.filter { it.isDigit() }
+        if (code.length == 6) codes.trySend(code)
+        else _state.value = SetupState.WaitingForPairingCode(pairingPort > 0, "The pairing code has 6 digits.")
+    }
+
+    /** Silent restart used after reboot (no UI): only works once paired and Wi-Fi is up. */
+    suspend fun quietRestart(): Boolean = runCatching {
+        if (shizukuReady()) return true
+        if (!isPaired) return false
+        if (!devOptionsOn() || !shizukuInstalled() || !wifiConnected()) return false
+        enableWirelessDebuggingIfAllowed()
+        val m = AdbManager.get(context)
+        if (!tryConnect(m, 20_000)) return false
+        startShizukuOver(m)
+        waitForShizuku()
+    }.onFailure { Log.w(TAG, "quiet restart failed", it) }.getOrDefault(false)
+
+    private suspend fun run() {
+        _state.value = SetupState.Working("Checking your phone")
+        if (shizukuReady() && Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED) {
+            grantSelfSecureSettingsViaShizuku()
+            _state.value = SetupState.Done("Shizuku is already running and ready.")
+            return
+        }
+        if (!shizukuInstalled()) { _state.value = SetupState.NeedsShizukuApp; return }
+        if (!shizukuReady()) {
+            if (!devOptionsOn()) { _state.value = SetupState.NeedsDeveloperOptions; return }
+            if (!wifiConnected()) { _state.value = SetupState.NeedsWifi; return }
+
+            enableWirelessDebuggingIfAllowed()
+            val m = AdbManager.get(context)
+            _state.value = SetupState.Working("Connecting to Wireless debugging")
+            if (!tryConnect(m, 8_000)) {
+                pairOnce(m)
+                _state.value = SetupState.Working("Connecting to Wireless debugging")
+                if (!tryConnect(m, 20_000)) {
+                    error("Paired! But Wireless debugging didn't accept the connection. Make sure it's still on, then tap Try again.")
+                }
+            }
+            _state.value = SetupState.Working("Starting Shizuku")
+            startShizukuOver(m)
+            _state.value = SetupState.Working("Waiting for Shizuku")
+            if (!waitForShizuku()) error("Shizuku didn't start. Open the Shizuku app once, then tap Try again.")
+        }
+        if (Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED) {
+            _state.value = SetupState.Working("Asking Shizuku for access. Tap Allow")
+            withContext(Dispatchers.Main) { runCatching { Shizuku.requestPermission(REQ_PERMISSION) } }
+            val granted = withTimeoutOrNull(60_000) {
+                while (Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED) delay(500)
+                true
+            } ?: false
+            if (!granted) error("Shizuku is running, but access wasn't allowed. Tap Try again and choose Allow.")
+        }
+        grantSelfSecureSettingsViaShizuku()
+        _state.value = SetupState.Done("All set! Shizuku is running and View-Once Wi-Fi has full control.")
+    }
+
+    private suspend fun pairOnce(m: AdbManager) {
+        startMdns()
+        _state.value = SetupState.WaitingForPairingCode(pairingPort > 0)
+        PairingNotification.show(context, "In Wireless debugging, tap “Pair device with pairing code”, then type the 6 digits here.")
+        while (true) {
+            val code = codes.receive()
+            _state.value = SetupState.Working("Pairing")
+            val port = withTimeoutOrNull(15_000) {
+                while (pairingPort <= 0) delay(300)
+                pairingPort
+            }
+            if (port == null) {
+                _state.value = SetupState.WaitingForPairingCode(false, "Couldn't find the pairing window. Keep the “Pair device with pairing code” dialog open and enter the code again.")
+                PairingNotification.show(context, "Keep the pairing dialog open, then enter the code again.")
+                continue
+            }
+            val ok = runCatching { m.pair(port, code) }
+                .onFailure { Log.w(TAG, "pair failed", it) }
+                .getOrDefault(false)
+            if (ok) {
+                PairingNotification.cancel(context)
+                return
+            }
+            _state.value = SetupState.WaitingForPairingCode(true, "That code didn't work. Check the 6 digits (a new code appears each time the dialog opens).")
+            PairingNotification.show(context, "That code didn't work. Try again.")
+        }
+    }
+
+    private val prefs = context.getSharedPreferences("shizuku_setup", Context.MODE_PRIVATE)
+
+    /** True once this app has paired with Wireless debugging (so restarts need no code). */
+    val isPaired: Boolean get() = prefs.getBoolean("paired", false)
+
+    /** Can we bring Shizuku back with no user input once Wi-Fi is around? */
+    val canAutoRestart: Boolean get() = isPaired && canWriteSecureSettings()
+
+    private fun tryConnect(m: AdbManager, timeoutMs: Long): Boolean = try {
+        (m.isConnected || m.connectTls(context, timeoutMs)).also { ok ->
+            if (ok && !isPaired) prefs.edit().putBoolean("paired", true).apply()
+        }
+    } catch (e: AdbPairingRequiredException) {
+        false
+    } catch (t: Throwable) {
+        Log.i(TAG, "connect failed: ${t.message}")
+        false
+    }
+
+    private fun startShizukuOver(m: AdbManager) {
+        val path = m.shell("pm path $SHIZUKU_PKG").lineSequence()
+            .firstOrNull { it.startsWith("package:") }?.removePrefix("package:")?.trim()?.removeSuffix("base.apk")
+            ?: error("Shizuku isn't installed.")
+        val abi = when {
+            Build.SUPPORTED_ABIS.any { it.startsWith("arm64") } -> "arm64"
+            Build.SUPPORTED_ABIS.any { it.startsWith("x86_64") } -> "x86_64"
+            Build.SUPPORTED_ABIS.any { it.startsWith("x86") } -> "x86"
+            else -> "arm"
+        }
+        // Let us switch Wireless debugging on ourselves next time (survives reboots).
+        runCatching { m.shell("pm grant ${context.packageName} ${Manifest.permission.WRITE_SECURE_SETTINGS}") }
+        val out = m.shell("${path}lib/$abi/libshizuku.so")
+        Log.i(TAG, "shizuku starter: ${out.takeLast(300)}")
+    }
+
+    private suspend fun waitForShizuku(): Boolean =
+        withTimeoutOrNull(20_000) { while (!shizukuReady()) delay(500); true } ?: false
+
+    /** If Shizuku is up already, use it to grant WRITE_SECURE_SETTINGS for future one-tap restarts. */
+    private suspend fun grantSelfSecureSettingsViaShizuku() {
+        if (canWriteSecureSettings()) return
+        runCatching {
+            context.graph.registry.shizuku.grantSelf(Manifest.permission.WRITE_SECURE_SETTINGS)
+        }.onFailure { Log.i(TAG, "couldn't pre-grant secure settings: ${it.message}") }
+    }
+
+    @SuppressLint("NewApi")
+    private fun enableWirelessDebuggingIfAllowed() {
+        if (!canWriteSecureSettings()) return
+        runCatching { Settings.Global.putInt(context.contentResolver, "adb_wifi_enabled", 1) }
+            .onFailure { Log.w(TAG, "couldn't enable wireless debugging", it) }
+    }
+
+    fun canWriteSecureSettings() =
+        context.checkSelfPermission(Manifest.permission.WRITE_SECURE_SETTINGS) == PackageManager.PERMISSION_GRANTED
+
+    private fun startMdns() {
+        if (mdns?.isRunning == true) return
+        pairingPort = -1
+        mdns = AdbMdns(context, AdbMdns.SERVICE_TYPE_TLS_PAIRING) { _, port ->
+            Log.i(TAG, "pairing service on port $port")
+            pairingPort = port
+            val s = _state.value
+            if (s is SetupState.WaitingForPairingCode && !s.portFound) _state.value = s.copy(portFound = port > 0)
+        }.also { it.start() }
+    }
+
+    private fun stopMdns() { runCatching { mdns?.stop() }; mdns = null }
+
+    private fun shizukuReady() = runCatching { Shizuku.pingBinder() }.getOrDefault(false)
+
+    private fun shizukuInstalled() =
+        runCatching { context.packageManager.getPackageInfo(SHIZUKU_PKG, 0); true }.getOrDefault(false)
+
+    private fun devOptionsOn() =
+        Settings.Global.getInt(context.contentResolver, Settings.Global.DEVELOPMENT_SETTINGS_ENABLED, 0) == 1
+
+    private fun wifiConnected(): Boolean {
+        val cm = context.getSystemService(ConnectivityManager::class.java) ?: return false
+        return cm.allNetworks.any { n ->
+            cm.getNetworkCapabilities(n)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
+        }
+    }
+
+    private fun friendly(t: Throwable): String = when {
+        t is IllegalStateException && t.message != null -> t.message!!
+        else -> "Something went wrong: ${t.message ?: t.javaClass.simpleName}. Tap Try again."
+    }
+
+    companion object {
+        private const val TAG = "ViewOnce/Setup"
+        const val SHIZUKU_PKG = SystemIntents.SHIZUKU_PACKAGE
+        const val REQ_PERMISSION = 4022
+    }
+}
+
+/** Notification with a reply box so the code can be typed while the pairing dialog stays open. */
+object PairingNotification {
+    const val KEY_CODE = "pairing_code"
+    private const val ID = 4
+
+    @SuppressLint("MissingPermission")
+    fun show(context: Context, text: String) {
+        val input = RemoteInput.Builder(KEY_CODE).setLabel("6-digit pairing code").build()
+        val pi = PendingIntent.getBroadcast(
+            context, 30, Intent(context, PairingCodeReceiver::class.java),
+            PendingIntent.FLAG_MUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        val action = NotificationCompat.Action.Builder(0, "Enter pairing code", pi)
+            .addRemoteInput(input)
+            .setAllowGeneratedReplies(false)
+            .build()
+        val n = NotificationCompat.Builder(context, Notifications.CHANNEL_ALERTS)
+            .setSmallIcon(R.drawable.ic_notification)
+            .setColor(0xFF0E7C66.toInt())
+            .setContentTitle("Enter the Wireless debugging code")
+            .setContentText(text)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(text))
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setCategory(NotificationCompat.CATEGORY_RECOMMENDATION)
+            .setOnlyAlertOnce(true)
+            .setOngoing(true)
+            .addAction(action)
+            .build()
+        runCatching { NotificationManagerCompat.from(context).notify(ID, n) }
+    }
+
+    fun cancel(context: Context) = NotificationManagerCompat.from(context).cancel(ID)
+}
+
+class PairingCodeReceiver : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent) {
+        val code = RemoteInput.getResultsFromIntent(intent)?.getCharSequence(PairingNotification.KEY_CODE)?.toString() ?: return
+        context.graph.shizukuSetup.submitCode(code)
+        PairingNotification.show(context, "Pairing… you can close this.")
+    }
+}

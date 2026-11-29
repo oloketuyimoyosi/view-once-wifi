@@ -1,0 +1,2 @@
+-keep class app.viewonce.wifi.hotspot.shizuku.PrivilegedService { *; }
+-keep class rikka.shizuku.** { *; }
