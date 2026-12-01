@@ -118,7 +118,9 @@ internal class SoftApBridge(private val binderFor: (String) -> IBinder = ::syste
             @Suppress("UNCHECKED_CAST")
             (cfg.javaClass.getMethod("getBlockedClientList").invoke(cfg) as List<MacAddress>).map { it.toString() }
         }.getOrDefault(emptyList())
+        val band = runCatching { cfg.javaClass.getMethod("getBand").invoke(cfg) as Int }.getOrNull()
         return JSONObject()
+            .put("band", band ?: JSONObject.NULL)
             .put("ssid", ssid ?: "")
             .put("passphrase", cfg.passphrase ?: JSONObject.NULL)
             .put("security", cfg.securityType)
@@ -154,6 +156,13 @@ internal class SoftApBridge(private val binderFor: (String) -> IBinder = ::syste
         runCatching {
             builderCls.getMethod("setBlockedClientList", List::class.java).invoke(b, blocked)
         }.onFailure { Log.w("ViewOnce/Priv", "setBlockedClientList unsupported", it) }
+
+        // Band (e.g. force 2.4 GHz so every guest phone can see the network).
+        if (json.has("band") && !json.isNull("band")) {
+            runCatching {
+                builderCls.getMethod("setBand", Int::class.javaPrimitiveType).invoke(b, json.getInt("band"))
+            }.onFailure { Log.w("ViewOnce/Priv", "setBand unsupported", it) }
+        }
 
         val cfg = builderCls.getMethod("build").invoke(b) as SoftApConfiguration
         val wm = wifiManager()

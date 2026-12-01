@@ -28,6 +28,16 @@ interface HotspotBackend {
 
     suspend fun blockClient(mac: String)
 
+    /** Lets a previously blocked device join again. */
+    suspend fun unblockClient(mac: String) {}
+
+    /**
+     * [session] = true before a session's hotspot starts: make every guest byte visible to the
+     * interface counters (e.g. turn tethering hardware offload off). false restores the user's
+     * original setting. Must be idempotent and survive process death.
+     */
+    suspend fun setMeteringMode(session: Boolean) {}
+
     /** rx+tx bytes on the hotspot interface, or null if unreadable. */
     suspend fun interfaceBytes(): Long?
 

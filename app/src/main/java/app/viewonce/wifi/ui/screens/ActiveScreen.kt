@@ -1,5 +1,6 @@
 package app.viewonce.wifi.ui.screens
 
+import androidx.compose.material.icons.automirrored.rounded.Undo
 import app.viewonce.wifi.ui.components.StatusBarBackdrop
 import android.app.Activity
 import android.view.WindowManager
@@ -152,7 +153,7 @@ fun ActiveScreen(vm: MainViewModel) {
                     if (r == SnackbarResult.ActionPerformed) vm.endForEveryone()
                 }
                 is HostEvent.Message -> snackbar.showSnackbar(e.text)
-                is HostEvent.GuestJoined -> Unit
+                else -> Unit // joins/leaves/kicks are announced by sound (SoundDirector)
             }
         }
     }
@@ -182,7 +183,7 @@ fun ActiveScreen(vm: MainViewModel) {
                 Spacer(Modifier.height(20.dp))
                 GuestsSection(
                     session, now, canKick = Capability.BLOCK_CLIENT in caps, tracks = session.tracksClients,
-                    nicknames = nicknames, onKick = vm::kick, onRename = { mac -> renaming = mac },
+                    nicknames = nicknames, onKick = vm::kick, onUnkick = vm::unkick, onRename = { mac -> renaming = mac },
                 )
                 Spacer(Modifier.height(16.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.fillMaxWidth()) {
@@ -375,6 +376,7 @@ private fun GuestsSection(
     tracks: Boolean,
     nicknames: Map<String, String>,
     onKick: (String) -> Unit,
+    onUnkick: (String) -> Unit,
     onRename: (String) -> Unit,
 ) {
     SectionLabel("Guests")
@@ -385,7 +387,7 @@ private fun GuestsSection(
                 s.guests.isEmpty() -> EmptyGuests("No one yet. Up to ${plural(s.guestLimit, "person", "people")} can join.")
                 else -> s.guests.forEachIndexed { i, g ->
                     androidx.compose.runtime.key(g.mac) {
-                        Box(Modifier.enterRise()) { GuestRow(i, g, nicknames[g.mac], now, canKick, onKick, onRename) }
+                        Box(Modifier.enterRise()) { GuestRow(i, g, nicknames[g.mac], now, canKick, onKick, onUnkick, onRename) }
                     }
                 }
             }
@@ -410,6 +412,7 @@ private fun GuestRow(
     now: Long,
     canKick: Boolean,
     onKick: (String) -> Unit,
+    onUnkick: (String) -> Unit,
     onRename: (String) -> Unit,
 ) {
     val active = g.isLive
@@ -474,6 +477,14 @@ private fun GuestRow(
                 Icon(Icons.Rounded.PersonRemove, null, Modifier.size(18.dp), tint = AppTheme.extra.danger)
                 Spacer(Modifier.width(6.dp))
                 Text("Kick", color = AppTheme.extra.danger)
+            }
+        } else if (canKick && (g.status == GuestStatus.KICKED || g.status == GuestStatus.TIME_UP)) {
+            // Undo: unblock them. They keep the time they had left (or get +2 min if it ran out).
+            Spacer(Modifier.width(8.dp))
+            TextButton(onClick = { onUnkick(g.mac) }) {
+                Icon(Icons.AutoMirrored.Rounded.Undo, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.primary)
+                Spacer(Modifier.width(6.dp))
+                Text("Let back in", color = MaterialTheme.colorScheme.primary)
             }
         }
     }

@@ -1,5 +1,6 @@
 package app.viewonce.wifi.ui.components
 
+import app.viewonce.wifi.graph
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -149,7 +150,9 @@ fun StatusPill(text: String, color: Color, modifier: Modifier = Modifier, pulsin
 @Composable
 fun CredentialField(label: String, value: String, style: TextStyle, modifier: Modifier = Modifier) {
     val clipboard = LocalClipboardManager.current
+    val sounds = androidx.compose.ui.platform.LocalContext.current.graph.sounds
     var copied by remember { mutableStateOf(false) }
+    LaunchedEffect(copied) { if (copied) sounds.play(app.viewonce.wifi.sound.Sfx.TAP) }
     LaunchedEffect(copied) { if (copied) { delay(1500); copied = false } }
     Row(
         modifier

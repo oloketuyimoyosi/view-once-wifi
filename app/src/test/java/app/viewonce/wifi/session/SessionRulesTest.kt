@@ -204,4 +204,64 @@ class SessionRulesTest {
         assertTrue(r.effects.isEmpty())
         assertEquals(EndReason.USER_ENDED, r.state.endReason)
     }
+
+    // ---- Data only counts while a guest is connected ----
+
+    @Test fun noTrafficCountedWhileNobodyConnected() {
+        // The phone's own chatter on the hotspot interface must not eat the pool.
+        var s = new().t(0, emptyList(), bytes = 1_000).state
+        s = s.t(1_000, emptyList(), bytes = 50_000).state
+        s = s.t(2_000, emptyList(), bytes = 90_000).state
+        assertEquals(0L, s.usedBytes)
+        // A guest joins: their traffic counts from here on, not the earlier chatter.
+        s = s.t(3_000, listOf(a), bytes = 100_000).state
+        assertEquals(10_000L, s.usedBytes)
+        s = s.t(4_000, listOf(a), bytes = 130_000).state
+        assertEquals(40_000L, s.usedBytes)
+    }
+
+    @Test fun trafficRightAfterLastGuestLeavesStillCounts() {
+        var s = new().t(0, listOf(a), bytes = 0).state
+        s = s.t(1_000, emptyList(), bytes = 5_000).state   // left during this interval
+        assertEquals(5_000L, s.usedBytes)
+        s = s.t(2_000, emptyList(), bytes = 9_000).state   // nobody since: ignored
+        assertEquals(5_000L, s.usedBytes)
+    }
+
+    @Test fun manualModeStillCountsWithoutClientList() {
+        var s = new(tracks = false).t(0, null, bytes = 0).state
+        s = s.t(1_000, null, bytes = 7_000).state
+        assertEquals(7_000L, s.usedBytes)
+    }
+
+    // ---- Unkick ----
+
+    @Test fun unkickLetsGuestBackWithRemainingTime() {
+        var s = new().t(0, listOf(a, b)).state
+        s = SessionRules.kick(s, a.mac)
+        val beforeExpiry = s.guests.first { it.mac == a.mac.lowercase() }.expiresAtMs
+        s = SessionRules.unkick(s, a.mac, 10_000, rules)
+        val g = s.guests.first { it.mac == a.mac.lowercase() }
+        assertEquals(GuestStatus.AWAY, g.status)
+        assertEquals(beforeExpiry, g.expiresAtMs)
+        assertTrue(a.mac.lowercase() !in s.blockedMacs)
+        s = s.t(11_000, listOf(a, b)).state
+        assertEquals(GuestStatus.CONNECTED, s.guests.first { it.mac == a.mac.lowercase() }.status)
+    }
+
+    @Test fun unkickAfterTimeUpGivesTwoMoreMinutes() {
+        var s = new().t(0, listOf(a)).state
+        s = s.copy(deadlineMs = 60 * 60_000L)
+        s = s.t(5 * 60_000L, listOf(a)).state             // A's own 5 min ran out
+        assertEquals(GuestStatus.TIME_UP, s.guests.single().status)
+        s = SessionRules.unkick(s, a.mac, 6 * 60_000L, rules)
+        assertEquals(6 * 60_000L + rules.extendMs, s.guests.single().expiresAtMs)
+        assertTrue(s.blockedMacs.isEmpty())
+    }
+
+    @Test fun guestLeavingEmitsEffect() {
+        var s = new().t(0, listOf(a)).state
+        val r = s.t(1_000, emptyList())
+        assertTrue(r.effects.contains(Effect.GuestLeft(a.mac.lowercase())))
+    }
 }

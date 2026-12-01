@@ -20,6 +20,8 @@ data class HotspotConfig(
     /** 0 = no limit (system default). */
     val maxClients: Int = 0,
     val blockedMacs: Set<String> = emptySet(),
+    /** SoftApConfiguration band bitmask (1 = 2.4 GHz, 2 = 5 GHz, 3 = either). null = don't change. */
+    val band: Int? = null,
 ) {
     override fun toString(): String =
         "HotspotConfig(ssid=$ssid, passphrase=${if (passphrase == null) "none" else "***"}, " +
@@ -43,3 +45,6 @@ enum class Capability {
 }
 
 fun normalizeMac(mac: String): String = mac.trim().lowercase()
+
+/** SoftApConfiguration.BAND_2GHZ: every phone can see a 2.4 GHz network. */
+const val BAND_2GHZ = 1

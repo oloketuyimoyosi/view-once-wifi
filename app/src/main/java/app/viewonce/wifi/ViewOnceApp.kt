@@ -1,5 +1,8 @@
 package app.viewonce.wifi
 
+import app.viewonce.wifi.sound.SoundPlayer
+import app.viewonce.wifi.sound.SoundDirector
+import app.viewonce.wifi.analytics.MavulyAnalytics
 import app.viewonce.wifi.setup.ShizukuStartJob
 import app.viewonce.wifi.hotspot.ManualBackend
 import app.viewonce.wifi.hotspot.FakeBackend
@@ -29,6 +32,7 @@ class AppGraph(app: Application) {
     val registry = BackendRegistry(ShizukuBackend(app))
     val restoreManager = RestoreManager(store, registry::byId)
     val shizukuSetup = ShizukuAutoSetup(app, appScope)
+    val sounds = SoundPlayer(app) { settings.current.sounds }
     val controller = SessionController(
         scope = appScope,
         store = store,
@@ -36,6 +40,8 @@ class AppGraph(app: Application) {
         selectBackend = { registry.select(settings.current.backendPreference) },
         rules = { settings.current.rules() },
         ssidPrefix = { settings.current.ssidPrefix },
+        turnOffHotspotOnEnd = { settings.current.turnOffHotspotOnEnd },
+        guestBand24 = { settings.current.guestBand24 },
     )
 }
 
@@ -47,8 +53,12 @@ class ViewOnceApp : Application() {
         super.onCreate()
         // Conscrypt provides the TLS 1.3 keying-material export that Wireless-debugging pairing needs.
         runCatching { java.security.Security.insertProviderAt(org.conscrypt.Conscrypt.newProvider(), 1) }
+        DiagLog.init(this)
         graph = AppGraph(this)
         Notifications.createChannels(this)
+        SoundDirector(graph.appScope, graph.controller, graph.sounds).start()
+        // Mavuly Hackathon app tracking: session-start on open + heartbeat while open.
+        MavulyAnalytics(this, graph.appScope).install()
 
         // Crash-safe restore: any unfinished session is put back as soon as we can.
         val freshBoot = SystemClock.elapsedRealtime() < 5 * 60_000L

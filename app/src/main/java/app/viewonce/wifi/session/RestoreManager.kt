@@ -35,7 +35,11 @@ class RestoreManager(
 
     suspend fun hasPendingRestore(): Boolean = store.loadRecord() != null
 
-    suspend fun restoreIfNeeded(restartHotspot: Boolean = true): RestoreResult = mutex.withLock {
+    /**
+     * [turnOff]: after restoring the user's own name/password, switch the hotspot off instead of
+     * restarting it (Settings → "Turn hotspot off when I end").
+     */
+    suspend fun restoreIfNeeded(restartHotspot: Boolean = true, turnOff: Boolean = false): RestoreResult = mutex.withLock {
         val record = store.loadRecord() ?: return@withLock RestoreResult.AlreadyClean
         val backend = backendById(record.backendId)
         if (backend == null || backend.id == ManualBackend.ID) {
@@ -48,8 +52,11 @@ class RestoreManager(
                 // Each attempt is bounded so a hung backend can't freeze the restore forever.
                 kotlinx.coroutines.withTimeoutOrNull(attemptTimeoutMs) {
                     backend.applyConfig(record.original)
-                    if (restartHotspot && Capability.START_STOP in backend.capabilities()) {
-                        backend.startHotspot() // restart: drops every guest, broadcasts the original SSID
+                    // Best effort: never let this block getting the user's hotspot back.
+                    runCatching { backend.setMeteringMode(false) }
+                    if (Capability.START_STOP in backend.capabilities()) {
+                        if (turnOff) backend.stopHotspot()          // guests dropped, hotspot off
+                        else if (restartHotspot) backend.startHotspot() // restart: broadcasts the original SSID
                     }
                     true
                 } ?: throw BackendException("${backend.displayName} didn't respond in time")

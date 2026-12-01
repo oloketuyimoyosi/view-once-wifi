@@ -20,7 +20,11 @@ class TestBackend(
     var failApplies = 0
     var applyCalls = 0
     var startCalls = 0
+    var stopCalls = 0
     val blocked = mutableListOf<String>()
+    val unblocked = mutableListOf<String>()
+    /** History of setMeteringMode calls (true = session, false = restored). */
+    val metering = mutableListOf<Boolean>()
     val clients = MutableStateFlow<List<Client>>(emptyList())
     var bytes: Long? = 0
 
@@ -45,11 +49,13 @@ class TestBackend(
         systemConfig = config
     }
     override suspend fun startHotspot() { startCalls++ }
-    override suspend fun stopHotspot() = Unit
+    override suspend fun stopHotspot() { stopCalls++ }
     override fun connectedClients(): Flow<List<Client>> = flow {
         while (true) { emit(clients.value); delay(500) }
     }
     override suspend fun blockClient(mac: String) { blocked += mac }
+    override suspend fun unblockClient(mac: String) { unblocked += mac }
+    override suspend fun setMeteringMode(session: Boolean) { metering += session }
     override suspend fun interfaceBytes() = bytes
     override suspend fun perClientBytes(): Map<String, Long>? = null
 }

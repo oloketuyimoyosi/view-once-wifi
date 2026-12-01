@@ -49,6 +49,10 @@ sealed interface HostState {
 
 sealed interface HostEvent {
     data class GuestJoined(val mac: String) : HostEvent
+    data class GuestLeft(val mac: String) : HostEvent
+    data class Kicked(val mac: String) : HostEvent
+    data class Unkicked(val mac: String) : HostEvent
+    data object Extended : HostEvent
     data class Spike(val bytesInWindow: Long) : HostEvent
     data class Message(val text: String) : HostEvent
 }
@@ -63,6 +67,10 @@ class SessionController(
     private val clock: () -> Long = System::currentTimeMillis,
     private val generator: CredentialGenerator = CredentialGenerator(),
     private val tickMs: Long = 1_000,
+    /** Settings → "Turn hotspot off when I end". */
+    private val turnOffHotspotOnEnd: () -> Boolean = { false },
+    /** Settings → "2.4 GHz for guests": every phone can see it (many budget phones have no 5 GHz). */
+    private val guestBand24: () -> Boolean = { false },
 ) {
     private val _state = MutableStateFlow<HostState>(HostState.Idle)
     val state: StateFlow<HostState> = _state.asStateFlow()
@@ -128,11 +136,16 @@ class SessionController(
         val b = selectBackend()
         _state.value = HostState.Starting(plan, "Connecting to ${b.displayName}")
         val caps = b.capabilities()
-        val original = store.loadOriginal()
-            ?: b.readConfig()?.also { store.saveOriginal(it) }
+        val live = runCatching { b.readConfig() }.getOrNull()
+        val savedOriginal = store.loadOriginal()
+            ?: live?.also { store.saveOriginal(it) }
             ?: throw BackendException("Add your hotspot name and password first (Settings → Your hotspot).")
-        val temp = customTemp?.copy(maxClients = plan.guestLimit)
+        // Remember the user's own band so it comes back exactly as it was.
+        val original = savedOriginal.copy(band = live?.band ?: savedOriginal.band)
+        val baseTemp = customTemp?.copy(maxClients = plan.guestLimit)
             ?: generator.temporaryConfig(ssidPrefix(), plan.guestLimit)
+        val temp = baseTemp.copy(band = if (guestBand24()) app.viewonce.wifi.hotspot.BAND_2GHZ else original.band)
+        app.viewonce.wifi.DiagLog.log("Session", "start: guests=${plan.guestLimit}, your band=${original.band}, guest band=${temp.band}")
         if (temp.ssid == original.ssid) throw BackendException("The temporary name must be different from your own hotspot name.")
 
         // Persist BEFORE changing anything.
@@ -141,6 +154,10 @@ class SessionController(
         _state.value = HostState.Starting(plan, "Creating a temporary network")
         hotspotTouched = true
         b.applyConfig(temp)
+        // Accurate data: make sure guest traffic isn't hidden by hardware offload. Best effort:
+        // if a phone refuses, sharing still works and data is just less exact.
+        runCatching { b.setMeteringMode(true) }
+            .onFailure { android.util.Log.w("ViewOnce/Session", "metering mode unavailable: ${it.message}") }
         if (Capability.START_STOP in caps) {
             _state.value = HostState.Starting(plan, "Turning the hotspot on")
             b.startHotspot()
@@ -198,6 +215,7 @@ class SessionController(
                         runCatching { b.blockClient(e.mac) }.onFailure { notice("Couldn't remove a guest: ${it.message}") }
                     }
                     is Effect.GuestJoined -> _events.tryEmit(HostEvent.GuestJoined(e.mac))
+                    is Effect.GuestLeft -> _events.tryEmit(HostEvent.GuestLeft(e.mac))
                     is Effect.SpikeWarning -> _events.tryEmit(HostEvent.Spike(e.bytesInWindow))
                     is Effect.End -> ended = true
                 }
@@ -218,7 +236,12 @@ class SessionController(
         runCatching {
             store.addHistory(HistoryEntry(now, summary.guests, summary.bytes, summary.durationMs))
         }
-        _state.value = when (val r = restoreManager.restoreIfNeeded()) {
+        val turnOff = turnOffHotspotOnEnd()
+        app.viewonce.wifi.DiagLog.log(
+            "Session",
+            "ended (${summary.reason}): ${summary.guests} guests, ${summary.bytes} bytes counted, ${summary.durationMs / 1000}s; hotspot ${if (turnOff) "will be turned off" else "restarts with your details"}",
+        )
+        _state.value = when (val r = restoreManager.restoreIfNeeded(turnOff = turnOff)) {
             RestoreResult.Restored, RestoreResult.AlreadyClean -> HostState.Done(summary, null)
             is RestoreResult.NeedsManual -> HostState.Done(summary, r.original)
             is RestoreResult.Failed -> HostState.RestoreFailed(summary, r.message, r.original)
@@ -245,13 +268,23 @@ class SessionController(
     }
 
     fun extend() = scope.launch {
-        lock.withLock { mutateLive { it.copy(session = SessionRules.extend(it.session, rules())) } }
+        lock.withLock { mutateLive { it.copy(session = SessionRules.extend(it.session, rules())) } } ?: return@launch
+        _events.tryEmit(HostEvent.Extended)
+    }
+
+    /** Let a kicked (or timed-out) guest back in. */
+    fun unkick(mac: String) = scope.launch {
+        lock.withLock { mutateLive { it.copy(session = SessionRules.unkick(it.session, mac, clock(), rules())) } } ?: return@launch
+        _events.tryEmit(HostEvent.Unkicked(mac))
+        val b = backend ?: return@launch
+        runCatching { b.unblockClient(mac) }.onFailure { notice("Couldn't let that guest back in: ${it.message}") }
     }
 
     fun addGuestSlot() = scope.launch {
         val updated = lock.withLock {
             mutateLive { it.copy(session = SessionRules.addGuestSlot(it.session)) }
         } ?: return@launch
+        _events.tryEmit(HostEvent.Extended)
         val b = backend ?: return@launch
         if (Capability.MAX_CLIENTS in updated.capabilities) {
             val s = updated.session
@@ -263,6 +296,7 @@ class SessionController(
 
     fun kick(mac: String) = scope.launch {
         lock.withLock { mutateLive { it.copy(session = SessionRules.kick(it.session, mac)) } } ?: return@launch
+        _events.tryEmit(HostEvent.Kicked(mac))
         val b = backend ?: return@launch
         runCatching { b.blockClient(mac) }.onFailure { notice("Couldn't remove that guest: ${it.message}") }
     }

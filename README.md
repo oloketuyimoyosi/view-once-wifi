@@ -104,6 +104,37 @@ sysfs to `TrafficStats.getRx/TxBytes(iface)`. **QR codes** are encoded without a
 ASCII payloads (that header broke MIUI's Wi-Fi scanner). Guest networks can be **reused** (last 5 kept,
 encrypted) and passwords come in Easy / Numbers / Strong styles.
 
+**Accurate data.** Verified on a Redmi 10C (Android 13): a 67-second YouTube test now counts
+7.2 MB (it counted 355 KB before). What it took:
+(1) *Tethering hardware offload* (Qualcomm IPA) forwards guest traffic modem↔Wi-Fi in hardware,
+bypassing the kernel counters. During a session the app sets
+`Settings.Global.tether_offload_disabled = 1` (through its `WRITE_SECURE_SETTINGS` grant) and
+restores the original value when the session ends; the original is saved first, so a crash or
+reboot still restores it.
+(2) Counting uses Android's per-interface counters (`TrafficStats` for the hotspot interface);
+MIUI's SELinux denies even the shell access to `/sys/class/net/*/statistics`.
+(3) With nobody connected, the interface still carries the phone's own chatter (mDNS, IPv6 router
+adverts, ARP), so traffic only counts while a guest is connected (or was, at the previous reading).
+(4) The interface name comes from the tethering service (`onTetheredInterfacesChanged`).
+A persistent diagnostics log (`files/diag.log`, also shown in Settings → Diagnostics) records the
+data source and readings for each session.
+
+**Guest network on 2.4 GHz.** When the phone itself is on 5 GHz Wi-Fi, Android puts the hotspot on
+5 GHz too, which many budget phones can't see. Guest networks are forced to 2.4 GHz by default
+(Settings → Guest network); your hotspot's own band is saved and put back afterwards.
+
+**Ending a session** restores your own name and password, then turns the hotspot **off** by default
+(Settings → "Turn hotspot off when I end").
+
+**Guests**: kicked or timed-out guests can be **let back in** (they keep their remaining time, or
+get +2 min if it ran out). **Sounds** (Settings → Appearance; played on the media volume, also in
+silent/vibrate mode) mark sharing starting, guests joining/leaving, kicks, warnings and the hotspot
+coming back; they're synthesised by `tools/make_sounds.py` (no third-party audio).
+
+**Mavuly app tracking** (`analytics/MavulyAnalytics.kt`): `session-start` when the app opens and a
+`heartbeat` every 45 s while it's in the foreground, as the organisers' SDK spec asks. The device id
+is a random per-install UUID; nothing else (no names, networks or passwords) is sent.
+
 **No Wi-Fi?** Wireless debugging only runs on a real Wi-Fi network (the phone's own hotspot doesn't
 count, and persistent `adb tcpip` / loopback-only adbd are refused by SELinux without root, verified on
 a Redmi 10C). Once started, Shizuku keeps working on mobile data until a reboot. The app alerts when

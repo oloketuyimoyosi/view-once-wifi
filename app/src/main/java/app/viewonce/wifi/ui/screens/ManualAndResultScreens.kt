@@ -153,8 +153,9 @@ private fun Restored(vm: MainViewModel, summary: SessionSummary?) {
             Spacer(Modifier.height(28.dp))
             Text("Temporary network destroyed", style = MaterialTheme.typography.headlineMedium, textAlign = TextAlign.Center)
             Spacer(Modifier.height(8.dp))
+            val off = vm.settings.collectAsStateWithLifecycle().value.turnOffHotspotOnEnd
             Text(
-                "Your hotspot is back: “$ssid”",
+                if (off) "Your hotspot is off, with your own details back: “$ssid”" else "Your hotspot is back: “$ssid”",
                 style = MaterialTheme.typography.bodyLarge,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 textAlign = TextAlign.Center,

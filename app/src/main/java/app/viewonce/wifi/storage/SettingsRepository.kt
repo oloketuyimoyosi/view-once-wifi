@@ -36,6 +36,12 @@ data class AppSettings(
     val accent: String = "SIGNAL",
     /** True-black dark mode for AMOLED screens. */
     val pureBlack: Boolean = false,
+    /** Chimes for joins, kicks, warnings and the end of a session (silent on silent/vibrate). */
+    val sounds: Boolean = true,
+    /** End for everyone: restore your details, then switch the hotspot off (instead of back on). */
+    val turnOffHotspotOnEnd: Boolean = true,
+    /** Put the guest network on 2.4 GHz so every phone can see it. */
+    val guestBand24: Boolean = true,
 ) {
     fun rules() = RulesConfig(
         spikeEnabled = spikeEnabled,
@@ -70,6 +76,9 @@ class SettingsRepository(context: Context) {
         themeMode = prefs.getString("themeMode", "SYSTEM") ?: "SYSTEM",
         accent = prefs.getString("accent", "SIGNAL") ?: "SIGNAL",
         pureBlack = prefs.getBoolean("pureBlack", false),
+        sounds = prefs.getBoolean("sounds", true),
+        turnOffHotspotOnEnd = prefs.getBoolean("turnOffOnEnd", true), // new key: earlier builds saved "offOnEnd"=false
+        guestBand24 = prefs.getBoolean("band24", true),
     )
 
     fun update(block: (AppSettings) -> AppSettings) {
@@ -93,6 +102,9 @@ class SettingsRepository(context: Context) {
             .putString("themeMode", s.themeMode)
             .putString("accent", s.accent)
             .putBoolean("pureBlack", s.pureBlack)
+            .putBoolean("sounds", s.sounds)
+            .putBoolean("turnOffOnEnd", s.turnOffHotspotOnEnd)
+            .putBoolean("band24", s.guestBand24)
             .apply()
         _settings.value = s
     }

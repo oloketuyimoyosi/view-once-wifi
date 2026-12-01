@@ -207,6 +207,24 @@ fun SettingsScreen(vm: MainViewModel) {
             SectionLabel("Appearance")
             AppearanceSection(settings) { block -> vm.updateSettings(block) }
 
+            SectionLabel("Guest network")
+            Group {
+                ToggleRow(
+                    "Use 2.4 GHz for guests",
+                    "Every phone can see it. Many budget phones can't see 5 GHz networks. Your own hotspot's band comes back afterwards",
+                    settings.guestBand24,
+                ) { v -> vm.updateSettings { it.copy(guestBand24 = v) } }
+            }
+
+            SectionLabel("When a session ends")
+            Group {
+                ToggleRow(
+                    "Turn hotspot off when I end",
+                    "End for everyone puts your own name and password back, then switches the hotspot off instead of on",
+                    settings.turnOffHotspotOnEnd,
+                ) { v -> vm.updateSettings { it.copy(turnOffHotspotOnEnd = v) } }
+            }
+
             SectionLabel("Safety rules")
             Group {
                 ToggleRow("Warn on data spikes", "More than ${settings.spikeThresholdMb} MB in 10 seconds", settings.spikeEnabled) { v -> vm.updateSettings { it.copy(spikeEnabled = v) } }
@@ -228,7 +246,9 @@ fun SettingsScreen(vm: MainViewModel) {
             }
             Spacer(Modifier.height(24.dp))
             Text(
-                "View-Once Wi-Fi · built for Mavuly Hackathon. Limits are approximate. Temporary networks use WPA2 with a random 12-character password.",
+                "View-Once Wi-Fi · built for Mavuly Hackathon. Limits are approximate. " +
+                    "To count app usage for the hackathon, the app sends an anonymous session ping to Mavuly while it's open " +
+                    "(a random install ID only: no names, networks or passwords).",
                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             Spacer(Modifier.height(24.dp))

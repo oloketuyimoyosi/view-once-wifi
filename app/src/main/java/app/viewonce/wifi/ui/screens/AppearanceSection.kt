@@ -107,6 +107,12 @@ fun AppearanceSection(settings: AppSettings, update: ((AppSettings) -> AppSettin
             ) { v -> update { it.copy(pureBlack = v) } }
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
             SwitchRow(
+                "Sounds",
+                "Chimes when guests join or leave, kicks, warnings and when your hotspot is back. Uses your media volume.",
+                settings.sounds,
+            ) { v -> update { it.copy(sounds = v) } }
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+            SwitchRow(
                 "Animations",
                 "Pulses, springs and transitions. Off for a calmer, battery-friendlier app.",
                 settings.animations,

@@ -19,8 +19,11 @@ import java.util.function.Supplier
  */
 internal class TetheredClientWatcher(private val context: Context) {
 
-    /** [onNames] receives lowercase MAC -> hostname. Returns an unregister function. */
-    fun register(onNames: (Map<String, String>) -> Unit): () -> Unit {
+    /**
+     * [onNames] receives lowercase MAC -> hostname; [onWifiIface] the Wi-Fi tethering interface
+     * the system is actually using (e.g. "wlan1"). Returns an unregister function.
+     */
+    fun register(onNames: (Map<String, String>) -> Unit, onWifiIface: (String) -> Unit = {}): () -> Unit {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) runCatching { HiddenApiBypass.addHiddenApiExemptions("") }
 
         val tmClass = Class.forName("android.net.TetheringManager")
@@ -38,6 +41,11 @@ internal class TetheredClientWatcher(private val context: Context) {
                         .onFailure { Log.w(TAG, "couldn't read tethered clients", it) }
                     null
                 }
+                "onTetheredInterfacesChanged" -> {
+                    runCatching { wifiIfaceOf(args?.getOrNull(0))?.let(onWifiIface) }
+                        .onFailure { Log.w(TAG, "couldn't read tethered interfaces", it) }
+                    null
+                }
                 "hashCode" -> System.identityHashCode(proxy)
                 "equals" -> proxy === args?.getOrNull(0)
                 "toString" -> "ViewOnceTetheringCallback"
@@ -50,6 +58,29 @@ internal class TetheredClientWatcher(private val context: Context) {
         return {
             runCatching { tmClass.getMethod("unregisterTetheringEventCallback", cbClass).invoke(tm, callback) }
         }
+    }
+
+    /**
+     * Android 11-13 pass List<String>; 14+ also call with Set<TetheringInterface>
+     * (getType() == TETHERING_WIFI (0), getInterface()). Pick the Wi-Fi hotspot one.
+     */
+    private fun wifiIfaceOf(arg: Any?): String? {
+        val items = (arg as? Collection<*>).orEmpty().filterNotNull()
+        val typed = items.mapNotNull { item ->
+            if (item is String) null
+            else runCatching {
+                val type = item.javaClass.getMethod("getType").invoke(item) as Int
+                val name = item.javaClass.getMethod("getInterface").invoke(item) as String
+                if (type == 0) name else null
+            }.getOrNull()
+        }
+        typed.firstOrNull()?.let { Log.i(TAG, "tethering Wi-Fi interface: $it"); return it }
+        val name = items.filterIsInstance<String>().firstOrNull { n ->
+            !n.startsWith("rndis") && !n.startsWith("usb") && !n.startsWith("bt-pan") && !n.startsWith("ncm") &&
+                (n.startsWith("wlan") || n.startsWith("ap") || n.startsWith("swlan") || n.startsWith("softap") || n.contains("wifi"))
+        }
+        name?.let { Log.i(TAG, "tethering Wi-Fi interface: $it") }
+        return name
     }
 
     private fun namesOf(clients: Any?): Map<String, String> {

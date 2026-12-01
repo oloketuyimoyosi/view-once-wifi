@@ -192,6 +192,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun extend() = g.controller.extend()
     fun addGuestSlot() = g.controller.addGuestSlot()
     fun kick(mac: String) = g.controller.kick(mac)
+    fun unkick(mac: String) = g.controller.unkick(mac)
     fun confirmManualSetup() = g.controller.confirmManualSetup()
     fun confirmManualRestore() = g.controller.confirmManualRestore()
     fun retryRestore() = g.controller.retryRestore()

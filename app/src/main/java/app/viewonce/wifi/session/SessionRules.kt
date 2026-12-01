@@ -81,6 +81,7 @@ data class SessionState(
 sealed interface Effect {
     data class Block(val mac: String, val reason: GuestStatus) : Effect
     data class GuestJoined(val mac: String) : Effect
+    data class GuestLeft(val mac: String) : Effect
     data class SpikeWarning(val bytesInWindow: Long) : Effect
     data class End(val reason: EndReason) : Effect
 }
@@ -125,23 +126,16 @@ object SessionRules {
         var s = state
         val effects = mutableListOf<Effect>()
 
-        // 1. Data accounting on the hotspot interface (only guests are on the temp network).
+        // 1. Raw traffic on the hotspot interface since the last tick (applied in step 2b).
         var delta = 0L
         if (interfaceBytes != null) {
             val base = s.baselineBytes
-            if (base == null) {
-                s = s.copy(baselineBytes = interfaceBytes)
-            } else {
-                var used = interfaceBytes - base
-                var newBase = base
-                if (used < s.usedBytes) { // counter reset (interface restarted)
-                    newBase = interfaceBytes - s.usedBytes
-                    used = s.usedBytes
-                }
-                delta = used - s.usedBytes
-                s = s.copy(baselineBytes = newBase, usedBytes = used)
+            if (base != null) {
+                // Negative = the counter reset (interface restarted): count nothing for this tick.
+                delta = (interfaceBytes - (base + s.usedBytes)).coerceAtLeast(0)
             }
         }
+        val wasConnected = s.connectedCount
 
         // 2. Guests.
         if (clients != null && s.tracksClients) {
@@ -156,7 +150,10 @@ object SessionRules {
                         val c = present.getValue(g.mac)
                         g.copy(status = GuestStatus.CONNECTED, name = c.name ?: g.name, ip = c.ip ?: g.ip)
                     }
-                    else -> g.copy(status = GuestStatus.AWAY)
+                    else -> {
+                        if (g.status == GuestStatus.CONNECTED) effects += Effect.GuestLeft(g.mac)
+                        g.copy(status = GuestStatus.AWAY)
+                    }
                 }
             }.toMutableList()
             for (c in present.values) {
@@ -171,6 +168,17 @@ object SessionRules {
                 effects += Effect.GuestJoined(c.mac)
             }
             s = s.copy(guests = updated)
+        }
+
+        // 2b. Only traffic while a guest is (or was, at the last tick) connected counts. With nobody
+        //     connected, the interface still carries the phone's own chatter (mDNS, IPv6 router
+        //     adverts, ARP...), which must not eat into the guests' pool.
+        if (interfaceBytes != null) {
+            val guestTraffic = !s.tracksClients || clients == null || wasConnected > 0 || s.connectedCount > 0
+            val counted = if (guestTraffic) delta else 0L
+            val used = s.usedBytes + counted
+            s = s.copy(baselineBytes = interfaceBytes - used, usedBytes = used)
+            delta = counted
         }
 
         // 3. Per-guest data: exact if the backend has it, else split the interval's delta evenly.
@@ -264,6 +272,23 @@ object SessionRules {
     fun addGuestSlot(s: SessionState): SessionState {
         if (s.ended || s.guestLimit >= Presets.MAX_GUESTS) return s
         return s.copy(guestLimit = s.guestLimit + 1, poolBytes = s.poolBytes + s.plan.mbPerGuest * MB)
+    }
+
+    /**
+     * Undo a kick (or a per-guest time-out): unblock the device and let it rejoin. It keeps the
+     * time it had left; if that ran out meanwhile, it gets the standard extension (+2 min).
+     */
+    fun unkick(s: SessionState, mac: String, now: Long, rules: RulesConfig): SessionState {
+        val m = normalizeMac(mac)
+        if (s.ended) return s
+        return s.copy(
+            guests = s.guests.map { g ->
+                if (g.mac == m && (g.status == GuestStatus.KICKED || g.status == GuestStatus.TIME_UP)) {
+                    g.copy(status = GuestStatus.AWAY, expiresAtMs = maxOf(g.expiresAtMs, now + rules.extendMs))
+                } else g
+            },
+            blockedMacs = s.blockedMacs - m,
+        )
     }
 
     fun kick(s: SessionState, mac: String): SessionState {

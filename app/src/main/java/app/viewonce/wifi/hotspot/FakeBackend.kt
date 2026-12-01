@@ -65,6 +65,11 @@ class FakeBackend(private val clock: () -> Long = System::currentTimeMillis) : H
         applied = applied.copy(blockedMacs = applied.blockedMacs + normalizeMac(mac))
     }
 
+    override suspend fun unblockClient(mac: String) {
+        blockedAt.remove(normalizeMac(mac))
+        applied = applied.copy(blockedMacs = applied.blockedMacs - normalizeMac(mac))
+    }
+
     override suspend fun interfaceBytes(): Long {
         val start = startedAt ?: return 0L
         val now = clock()

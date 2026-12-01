@@ -1,5 +1,6 @@
 package app.viewonce.wifi.hotspot.shizuku
 
+import app.viewonce.wifi.DiagLog
 import android.content.ComponentName
 import android.content.ServiceConnection
 import android.content.pm.PackageManager
@@ -176,6 +177,7 @@ class ShizukuBackend(private val context: android.content.Context) : HotspotBack
             security = Security.fromAndroid(j.optInt("security", 1)),
             maxClients = j.optInt("maxClients", 0),
             blockedMacs = (0 until blocked.length()).map { normalizeMac(blocked.getString(it)) }.toSet(),
+            band = if (j.isNull("band") || !j.has("band")) null else j.getInt("band"),
         ).takeIf { it.ssid.isNotEmpty() }
     }
 
@@ -186,6 +188,7 @@ class ShizukuBackend(private val context: android.content.Context) : HotspotBack
             .put("security", config.security.androidValue)
             .put("maxClients", config.maxClients)
             .put("blocked", JSONArray(config.blockedMacs.toList()))
+        config.band?.let { json.put("band", it) }
         val err = ops().applySoftApConfig(json.toString())
         if (err.isNotEmpty()) throw BackendException("Couldn't change hotspot settings: $err")
         lastApplied = config
@@ -210,6 +213,8 @@ class ShizukuBackend(private val context: android.content.Context) : HotspotBack
         }
         iface = detectInterface(before)
         bytesSourceLogged = false
+        readings = 0
+        DiagLog.log("Data", "hotspot started, interface=$iface")
     }
 
     override suspend fun stopHotspot() = withContext(Dispatchers.IO) {
@@ -271,10 +276,20 @@ class ShizukuBackend(private val context: android.content.Context) : HotspotBack
         }
 
         val unregisterNames = runCatching {
-            TetheredClientWatcher(context).register { n ->
-                names = n
-                lastMacs?.let { emit(it) }
-            }
+            TetheredClientWatcher(context).register(
+                onNames = { n ->
+                    names = n
+                    lastMacs?.let { emit(it) }
+                },
+                // The system's own answer beats any guessing from interface names/addresses.
+                onWifiIface = { name ->
+                    if (iface != name) {
+                        Log.i(TAG, "hotspot interface from tethering service: $name (was $iface)")
+                        iface = name
+                        bytesSourceLogged = false
+                    }
+                },
+            )
         }.onFailure { Log.w(TAG, "device names unavailable (tethering callback)", it) }.getOrNull()
 
         val unregister = runCatching {
@@ -326,21 +341,25 @@ class ShizukuBackend(private val context: android.content.Context) : HotspotBack
      */
     override suspend fun interfaceBytes(): Long? = withContext(Dispatchers.IO) {
         val dev = currentIface() ?: run {
-            if (!bytesSourceLogged) { Log.w(TAG, "no hotspot interface found; data can't be measured"); bytesSourceLogged = true }
+            if (!bytesSourceLogged) { DiagLog.log("Data", "no hotspot interface found; data can't be measured"); bytesSourceLogged = true }
             return@withContext null
         }
         val viaShell = runCatching {
             val (out, code) = exec("cat /sys/class/net/$dev/statistics/rx_bytes /sys/class/net/$dev/statistics/tx_bytes")
-            if (code != 0) error("exit $code: ${out.take(120)}")
-            ShellParsers.sumCounters(out)
-        }.onFailure { if (!bytesSourceLogged) Log.w(TAG, "sysfs counters via Shizuku failed", it) }.getOrNull()
-        val result = viaShell ?: trafficStatsBytes(dev)
-        if (!bytesSourceLogged) {
-            Log.i(TAG, "data source for $dev: ${if (viaShell != null) "sysfs" else if (result != null) "TrafficStats" else "none"} = $result")
+            if (code != 0) error("exit $code: ${out.take(160)}")
+            ShellParsers.sumCounters(out) ?: error("unparseable: ${out.take(160)}")
+        }.onFailure { if (!bytesSourceLogged) DiagLog.log("Data", "sysfs counters via Shizuku failed: ${it.message}") }.getOrNull()
+        val stats = trafficStatsBytes(dev)
+        val result = viaShell ?: stats
+        readings++
+        if (!bytesSourceLogged || readings % 30 == 0) {
+            DiagLog.log("Data", "iface=$dev sysfs=$viaShell trafficStats=$stats -> using ${if (viaShell != null) "sysfs" else if (stats != null) "TrafficStats" else "none"}")
             bytesSourceLogged = true
         }
         result
     }
+
+    @Volatile private var readings = 0
 
     private fun trafficStatsBytes(dev: String): Long? = runCatching {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) runCatching { HiddenApiBypass.addHiddenApiExemptions("") }
@@ -352,6 +371,59 @@ class ShizukuBackend(private val context: android.content.Context) : HotspotBack
 
     override suspend fun perClientBytes(): Map<String, Long>? = null
 
+    override suspend fun unblockClient(mac: String) {
+        val cfg = lastApplied ?: throw BackendException("No active temporary config")
+        applyConfig(cfg.copy(blockedMacs = cfg.blockedMacs - normalizeMac(mac)))
+    }
+
+    private val meterPrefs by lazy { context.getSharedPreferences("metering", android.content.Context.MODE_PRIVATE) }
+
+    /**
+     * Tethering hardware offload (common on Qualcomm/MediaTek) forwards guest traffic modem<->Wi-Fi
+     * in hardware, bypassing the kernel counters we read, so usage was badly under-counted.
+     * During a session we switch it off (Settings.Global "tether_offload_disabled" = 1) and put the
+     * user's original value back afterwards. The original is saved first, so a crash or reboot
+     * mid-session still restores it.
+     */
+    override suspend fun setMeteringMode(session: Boolean) = withContext(Dispatchers.IO) {
+        val cr = context.contentResolver
+        val canWrite = context.checkSelfPermission(android.Manifest.permission.WRITE_SECURE_SETTINGS) ==
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+        // Reading global settings needs no permission.
+        fun read(): String = android.provider.Settings.Global.getString(cr, OFFLOAD_KEY) ?: "null"
+        suspend fun write(value: String?) {
+            if (canWrite) {
+                val ok = if (value == null) {
+                    // Global.putString(null) resets the value; "deleting" restores the system default.
+                    runCatching { android.provider.Settings.Global.putString(cr, OFFLOAD_KEY, null) }.getOrDefault(false)
+                } else android.provider.Settings.Global.putString(cr, OFFLOAD_KEY, value)
+                if (ok) return
+            }
+            val cmd = if (value == null) "settings delete global $OFFLOAD_KEY"
+            else "settings put global $OFFLOAD_KEY ${ShellParsers.shellQuote(value)}"
+            val (out, code) = exec(cmd)
+            if (code != 0) throw BackendException("settings write failed ($code): ${out.take(120)}")
+        }
+        try {
+            if (session) {
+                if (!meterPrefs.contains(KEY_OFFLOAD_PREV)) {
+                    meterPrefs.edit().putString(KEY_OFFLOAD_PREV, read()).commit()
+                }
+                write("1")
+                DiagLog.log("Data", "hardware offload OFF for metering (was ${meterPrefs.getString(KEY_OFFLOAD_PREV, "?")}, now ${read()}, via ${if (canWrite) "Settings API" else "shell"})")
+            } else {
+                val prev = meterPrefs.getString(KEY_OFFLOAD_PREV, null) ?: return@withContext
+                write(if (prev == "null") null else prev)
+                meterPrefs.edit().remove(KEY_OFFLOAD_PREV).commit()
+                DiagLog.log("Data", "hardware offload setting restored to $prev (now ${read()})")
+            }
+        } catch (t: Throwable) {
+            DiagLog.log("Data", "metering mode ${if (session) "ON" else "OFF"} FAILED: ${t.javaClass.simpleName}: ${t.message}")
+            throw t
+        }
+        Unit
+    }
+
     /** Grants this app a runtime/development permission using Shizuku's shell identity. */
     suspend fun grantSelf(permission: String) {
         val (out, code) = exec("pm grant $packageName $permission")
@@ -362,12 +434,18 @@ class ShizukuBackend(private val context: android.content.Context) : HotspotBack
         buildString {
             appendLine("route=" + runCatching { ops().route }.getOrElse { it.message })
             appendLine("uid=" + runCatching { ops().uid() }.getOrElse { "n/a (${it.message})" })
-            appendLine("readSoftApConfig=" + runCatching { ops().readSoftApConfig().take(200) }.getOrElse { it.message })
-            appendLine("iface=" + runCatching { currentIface() }.getOrNull())
-            appendLine("--- ip -4 -o addr ---")
-            appendLine(runCatching { exec("ip -4 -o addr show").first }.getOrDefault(""))
-            appendLine("--- cmd wifi help (softap) ---")
-            appendLine(runCatching { exec("cmd wifi help | grep -i -A2 softap").first }.getOrDefault(""))
+            appendLine("exec test=" + runCatching { exec("echo ok").let { "${it.second}: ${it.first.trim()}" } }.getOrElse { "FAILED ${it.message}" })
+            val dev = runCatching { currentIface() }.getOrNull()
+            appendLine("iface=$dev")
+            if (dev != null) {
+                appendLine("sysfs=" + runCatching { exec("cat /sys/class/net/$dev/statistics/rx_bytes /sys/class/net/$dev/statistics/tx_bytes").first.replace("\n", " ") }.getOrElse { "FAILED ${it.message}" })
+                appendLine("trafficStats=" + trafficStatsBytes(dev))
+            }
+            appendLine("offload setting=" + runCatching { android.provider.Settings.Global.getString(context.contentResolver, OFFLOAD_KEY) }.getOrElse { "n/a" })
+            appendLine("WRITE_SECURE_SETTINGS=" + (context.checkSelfPermission(android.Manifest.permission.WRITE_SECURE_SETTINGS) == android.content.pm.PackageManager.PERMISSION_GRANTED))
+            appendLine("readSoftApConfig=" + runCatching { ops().readSoftApConfig().take(120) }.getOrElse { it.message })
+            appendLine("--- recent diag log ---")
+            appendLine(DiagLog.read().lines().takeLast(40).joinToString("\n"))
         }
     }
 
@@ -375,5 +453,7 @@ class ShizukuBackend(private val context: android.content.Context) : HotspotBack
         const val ID = "shizuku"
         private const val TAG = "ViewOnce/Shizuku"
         private const val BIND_TIMEOUT_MS = 25_000L
+        private const val KEY_OFFLOAD_PREV = "offload_prev"
+        private const val OFFLOAD_KEY = "tether_offload_disabled"
     }
 }

@@ -248,4 +248,64 @@ class RestoreAndControllerTest {
         assertTrue(h.controller.state.value is HostState.StartFailed)
         assertEquals(0, h.backend.applyCalls)
     }
+
+    // ---- Accurate metering + unkick ----
+
+    @Test fun meteringModeIsOnDuringSessionAndRestoredAfter() = runTest {
+        val h = Harness(this)
+        h.controller.start(SessionPlan("data", 5, 30, 1))
+        runCurrent()
+        assertEquals(listOf(true), h.backend.metering)
+        h.controller.endForEveryone(); settle()
+        assertEquals(listOf(true, false), h.backend.metering)
+    }
+
+    @Test fun crashRecoveryAlsoRestoresMetering() = runTest {
+        val backend = TestBackend(systemConfig = temp)
+        val rm = RestoreManager(InMemorySessionStore(original, record()), { backend }, sleep = {})
+        rm.restoreIfNeeded()
+        assertEquals(listOf(false), backend.metering)
+    }
+
+    @Test fun unkickUnblocksOnBackend() = runTest {
+        val h = Harness(this)
+        h.controller.start(SessionPlan("data", 5, 30, 2))
+        runCurrent()
+        h.backend.clients.value = listOf(Client("aa:00:00:00:00:01"))
+        advanceTimeBy(2_000)
+        h.controller.kick("aa:00:00:00:00:01"); runCurrent()
+        h.controller.unkick("aa:00:00:00:00:01"); runCurrent()
+        assertEquals(listOf("aa:00:00:00:00:01"), h.backend.unblocked)
+        val live = h.controller.state.value as HostState.Live
+        assertTrue("aa:00:00:00:00:01" !in live.session.blockedMacs)
+        h.controller.endForEveryone(); settle()
+    }
+
+    @Test fun turnOffOnEndRestoresDetailsThenSwitchesHotspotOff() = runTest {
+        val backend = TestBackend(systemConfig = temp)
+        val rm = RestoreManager(InMemorySessionStore(original, record()), { backend }, sleep = {})
+        assertEquals(RestoreResult.Restored, rm.restoreIfNeeded(turnOff = true))
+        assertEquals(original, backend.systemConfig) // your own name/password are back first
+        assertEquals(1, backend.stopCalls)          // then the hotspot is switched off
+        assertEquals(0, backend.startCalls)
+    }
+
+    @Test fun guestsGet24GhzAndYourBandComesBack() = runTest {
+        val backend = TestBackend(systemConfig = HotspotConfig("Home", "home-password", band = 3))
+        val store = InMemorySessionStore(original = HotspotConfig("Home", "home-password"))
+        val c = SessionController(
+            scope = backgroundScope, store = store,
+            restoreManager = RestoreManager(store, { backend }, sleep = {}),
+            selectBackend = { backend }, rules = { RulesConfig(spikeEnabled = false) },
+            ssidPrefix = { "ViewOnce" }, clock = { testScheduler.currentTime },
+            guestBand24 = { true },
+        )
+        c.start(SessionPlan("data", 5, 30, 1))
+        runCurrent()
+        assertEquals(1, backend.systemConfig.band)          // guest network on 2.4 GHz
+        assertEquals(3, store.record!!.original.band)       // your band saved before any change
+        c.endForEveryone(); settle()
+        assertEquals("Home", backend.systemConfig.ssid)
+        assertEquals(3, backend.systemConfig.band)          // and put back afterwards
+    }
 }

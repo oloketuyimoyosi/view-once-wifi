@@ -57,10 +57,17 @@ internal class DirectOps : PrivOps {
         val t1 = Thread { runCatching { out.append(p.inputStream.bufferedReader().readText()) } }
         val t2 = Thread { runCatching { err.append(p.errorStream.bufferedReader().readText()) } }
         t1.start(); t2.start()
-        val finished = p.waitFor(15, TimeUnit.SECONDS)
-        if (!finished) p.destroy()
+        // ShizukuRemoteProcess only implements the blocking waitFor(); its timed variant polls
+        // exitValue(), which throws IllegalArgumentException ("process hasn't exited"). So wait on
+        // a helper thread and apply our own 15 s timeout.
+        val waiter = Thread { runCatching { p.waitFor() } }
+        waiter.start()
+        waiter.join(15_000)
+        val finished = !waiter.isAlive
+        if (!finished) runCatching { p.destroy() }
         t1.join(1_000); t2.join(1_000)
-        out.toString() + err.toString() + "\n__exit=" + (if (finished) p.exitValue() else 124)
+        val code = if (finished) runCatching { p.exitValue() }.getOrDefault(-1) else 124
+        out.toString() + err.toString() + "\n__exit=" + code
     } catch (t: Throwable) {
         "${t.javaClass.simpleName}: ${t.message}\n__exit=127"
     }

@@ -2,6 +2,7 @@
 
 package app.viewonce.wifi.ui.screens
 
+import app.viewonce.wifi.graph
 import kotlin.math.roundToInt
 import app.viewonce.wifi.ui.formatMinutes
 import app.viewonce.wifi.ui.components.StatusBarBackdrop
@@ -277,7 +278,10 @@ fun ReadyScreen(vm: MainViewModel) {
                                     p, selected = p.id == presetId,
                                     customMinutes = settings.customMinutes, customMb = settings.customMb,
                                     modifier = Modifier.weight(1f).enterRise(80 * (r * 2 + c)),
-                                ) { presetId = p.id }
+                                ) {
+                                    if (presetId != p.id) context.graph.sounds.play(app.viewonce.wifi.sound.Sfx.TAP)
+                                    presetId = p.id
+                                }
                             }
                         }
                     }
