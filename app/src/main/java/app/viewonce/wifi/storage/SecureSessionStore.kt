@@ -131,6 +131,7 @@ class SecureSessionStore(context: Context) : SessionStore {
             .put("max", c.maxClients)
             .put("blocked", JSONArray(c.blockedMacs.toList()))
             .put("band", c.band ?: JSONObject.NULL)
+            .put("autoOff", c.autoShutdown ?: JSONObject.NULL)
 
         fun configFromJson(j: JSONObject): HotspotConfig {
             val b = j.optJSONArray("blocked") ?: JSONArray()
@@ -141,6 +142,7 @@ class SecureSessionStore(context: Context) : SessionStore {
                 maxClients = j.optInt("max", 0),
                 blockedMacs = (0 until b.length()).map { b.getString(it) }.toSet(),
                 band = if (!j.has("band") || j.isNull("band")) null else j.getInt("band"),
+                autoShutdown = if (!j.has("autoOff") || j.isNull("autoOff")) null else j.getBoolean("autoOff"),
             )
         }
     }

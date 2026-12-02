@@ -46,7 +46,7 @@ internal class DirectOps : PrivOps {
         ShizukuBinderWrapper(raw)
     }
     private val softAp = SoftApBridge(binderFor)
-    private val tether = TetheringBridge(binderFor)
+    private val tether = TetheringBridge(binderFor, callerUid = { runCatching { Shizuku.getUid() }.getOrDefault(2000) })
 
     override fun uid(): Int = Shizuku.getUid()
 

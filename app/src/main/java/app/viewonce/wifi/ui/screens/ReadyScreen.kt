@@ -2,6 +2,8 @@
 
 package app.viewonce.wifi.ui.screens
 
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import app.viewonce.wifi.graph
 import kotlin.math.roundToInt
 import app.viewonce.wifi.ui.formatMinutes
@@ -227,11 +229,39 @@ fun ReadyScreen(vm: MainViewModel) {
                     ) { isStarting ->
                         Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
                             if (isStarting) {
+                              Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                if (starting?.userAction == true) {
+                                    // This phone won't let apps flip the hotspot switch: guide the user.
+                                    Surface(
+                                        shape = RoundedCornerShape(20.dp),
+                                        color = Color.White.copy(alpha = 0.12f),
+                                        modifier = Modifier.padding(horizontal = 20.dp).fillMaxWidth(),
+                                    ) {
+                                        Column(Modifier.padding(16.dp)) {
+                                            Text(starting.step, style = MaterialTheme.typography.titleMedium, color = extra.onHero)
+                                            Spacer(Modifier.height(4.dp))
+                                            Text(
+                                                "Your phone doesn't let apps switch the hotspot. The guest name and password are already set, so just flip the hotspot switch in quick settings. We'll carry on by ourselves.",
+                                                style = MaterialTheme.typography.bodySmall, color = extra.onHeroMuted,
+                                            )
+                                            Spacer(Modifier.height(10.dp))
+                                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                                Button(
+                                                    onClick = { app.viewonce.wifi.ui.SystemIntents.openHotspotSettings(context) },
+                                                    colors = ButtonDefaults.buttonColors(containerColor = extra.glow, contentColor = Color.Black),
+                                                    shape = RoundedCornerShape(14.dp),
+                                                ) { Text("Open hotspot settings") }
+                                                TextButton(onClick = vm::confirmUserToggle) { Text("It's on", color = extra.onHero) }
+                                            }
+                                        }
+                                    }
+                                }
                                 TextButton(onClick = vm::cancelStart) {
                                     Icon(Icons.Rounded.Close, null, Modifier.size(18.dp), tint = extra.onHero)
                                     Spacer(Modifier.width(6.dp))
                                     Text("Cancel", color = extra.onHero, style = MaterialTheme.typography.titleSmall)
                                 }
+                              }
                             } else {
                                 Text(
                                     if (canShare) "One tap. A new network that vanishes when you're done."

@@ -142,6 +142,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun generatePassword(): String = generator.password(12)
 
     fun cancelStart() = g.controller.cancelStart()
+    fun confirmUserToggle() = g.controller.confirmUserToggle()
 
     // ---- Guest names you've given (per device) ----
     val nicknames: StateFlow<Map<String, String>> = g.nicknames.names
@@ -155,6 +156,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     fun openSetup() { g.shizukuSetup.reset(); _showSetup.value = true }
     fun runSetup() = g.shizukuSetup.start()
+    fun askShizuku() = g.shizukuSetup.askShizuku()
     fun cancelSetup() = g.shizukuSetup.cancel()
     fun submitPairingCode(code: String) = g.shizukuSetup.submitCode(code)
     fun closeSetup() {

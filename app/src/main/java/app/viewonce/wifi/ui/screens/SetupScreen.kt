@@ -1,5 +1,11 @@
 package app.viewonce.wifi.ui.screens
 
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
 import androidx.compose.material.icons.rounded.Usb
 import androidx.compose.material.icons.rounded.Cable
 import androidx.activity.compose.BackHandler
@@ -82,6 +88,17 @@ fun SetupScreen(vm: MainViewModel) {
     val context = LocalContext.current
     BackHandler { vm.closeSetup() }
 
+    // The pairing code is typed into a notification, so notifications must be allowed first.
+    val notifLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (!granted) SystemIntents.openNotificationSettings(context)
+        vm.runSetup()
+    }
+    val startSetup: () -> Unit = {
+        val needsNotif = Build.VERSION.SDK_INT >= 33 &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        if (needsNotif) notifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS) else vm.runSetup()
+    }
+
     // Open the Wireless debugging screen for the user the first time pairing is needed.
     var openedWirelessDebugging by rememberSaveable { mutableStateOf(false) }
     LaunchedEffect(state is SetupState.WaitingForPairingCode) {
@@ -113,6 +130,12 @@ fun SetupScreen(vm: MainViewModel) {
                     ) { SystemIntents.openShizuku(context) }
                     SetupState.NeedsWifi -> NoWifiOptions(onWifi = { SystemIntents.openWifiSettings(context) })
                     is SetupState.WaitingForPairingCode -> Pairing(s, onOpen = { SystemIntents.openWirelessDebugging(context) }, onCode = vm::submitPairingCode)
+                    is SetupState.NeedsShizukuPermission -> AllowInShizuku(
+                        s.xiaomi,
+                        onOpenShizuku = { SystemIntents.openShizuku(context) },
+                        onPopups = { SystemIntents.openShizukuPopupPermission(context) },
+                        onAskAgain = vm::askShizuku,
+                    )
                     is SetupState.Done -> Finished(s.message)
                     is SetupState.Failed -> Problem(s.message)
                 }
@@ -121,11 +144,11 @@ fun SetupScreen(vm: MainViewModel) {
         }
         Column(Modifier.padding(horizontal = 20.dp, vertical = 14.dp)) {
             when (state) {
-                SetupState.Idle -> HeroButton("SET UP AUTOMATICALLY", Icons.Rounded.AutoFixHigh, onClick = vm::runSetup)
+                SetupState.Idle -> HeroButton("SET UP AUTOMATICALLY", Icons.Rounded.AutoFixHigh, onClick = startSetup)
                 is SetupState.Done -> HeroButton("CONTINUE", Icons.Rounded.CheckCircle, onClick = vm::closeSetup)
-                is SetupState.Working, is SetupState.WaitingForPairingCode ->
+                is SetupState.Working, is SetupState.WaitingForPairingCode, is SetupState.NeedsShizukuPermission ->
                     TextButton(onClick = vm::cancelSetup, modifier = Modifier.fillMaxWidth()) { Text("Cancel") }
-                else -> HeroButton("TRY AGAIN", Icons.Rounded.Refresh, onClick = vm::runSetup)
+                else -> HeroButton("TRY AGAIN", Icons.Rounded.Refresh, onClick = startSetup)
             }
         }
     }
@@ -173,6 +196,49 @@ private fun Working(step: String) {
         Text("$step…", style = MaterialTheme.typography.titleLarge, textAlign = TextAlign.Center)
         Spacer(Modifier.height(8.dp))
         Text("This takes a few seconds.", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+}
+
+@Composable
+private fun AllowInShizuku(xiaomi: Boolean, onOpenShizuku: () -> Unit, onPopups: () -> Unit, onAskAgain: () -> Unit) {
+    Column(Modifier.fillMaxWidth().padding(top = 16.dp)) {
+        Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+            IconBadge(Icons.Rounded.Key, tint = AppTheme.extra.warning, size = 88.dp)
+        }
+        Spacer(Modifier.height(16.dp))
+        Text("Allow View-Once Wi-Fi in Shizuku", style = MaterialTheme.typography.headlineSmall)
+        Spacer(Modifier.height(6.dp))
+        Text(
+            if (xiaomi) "Shizuku is running, but your phone hid its “Allow” pop-up (Xiaomi/Redmi phones do this). Two taps fix it:"
+            else "Shizuku is running, but its “Allow” pop-up didn't show. Two taps fix it:",
+            style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Spacer(Modifier.height(18.dp))
+        Column(verticalArrangement = Arrangement.spacedBy(18.dp)) {
+            NumberedStep(1, "Open Shizuku and tap “Authorized applications” (or “Manage apps”). Switch on View-Once Wi-Fi.") {
+                Button(onClick = onOpenShizuku, shape = RoundedCornerShape(14.dp)) { Text("Open Shizuku") }
+            }
+            NumberedStep(2, "Come back here. Setup carries on by itself as soon as access is on.")
+        }
+        Spacer(Modifier.height(20.dp))
+        Text("Prefer the pop-up?", style = MaterialTheme.typography.titleSmall)
+        Spacer(Modifier.height(4.dp))
+        Text(
+            if (xiaomi) "Allow Shizuku to “Display pop-up windows while running in the background”, then ask again."
+            else "Ask Shizuku to show it again.",
+            style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Spacer(Modifier.height(8.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (xiaomi) OutlinedButton(onClick = onPopups, shape = RoundedCornerShape(14.dp)) { Text("Allow pop-ups") }
+            OutlinedButton(onClick = onAskAgain, shape = RoundedCornerShape(14.dp)) { Text("Ask again") }
+        }
+        Spacer(Modifier.height(16.dp))
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+            Spacer(Modifier.width(10.dp))
+            Text("Waiting for access…", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
     }
 }
 

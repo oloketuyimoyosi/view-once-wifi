@@ -39,7 +39,7 @@ class BootReceiver : BroadcastReceiver() {
                 val g = context.graph
                 if (!g.restoreManager.hasPendingRestore()) return@launch
                 val r = withTimeoutOrNull(8_000) { g.restoreManager.restoreIfNeeded(restartHotspot = false) }
-                if (r !is RestoreResult.Restored && r !is RestoreResult.AlreadyClean) {
+                if (r !is RestoreResult.Restored && r !is RestoreResult.AlreadyClean && r !is RestoreResult.RestoredNeedsToggle) {
                     Notifications.alert(
                         context, Notifications.ID_RESTORE,
                         "Finish restoring your hotspot",

@@ -167,6 +167,11 @@ adb shell sh /storage/emulated/0/Android/data/moe.shizuku.privileged.api/start.s
   The boot notification asks you to open the app (and start Shizuku) **before** turning the hotspot on.
 - Disconnects are detected through the neighbour table, so "everyone left" can lag by up to ~30 s on some phones.
 - Caps are approximate (1 s polling; the session ends at 90% of the pool to absorb overshoot).
-- Device names usually aren't available without root, so guests show as "Guest N" with their (often randomised) MAC.
+- Device names come from the guest's DHCP hostname or, failing that, an mDNS (Bonjour) reverse lookup.
+  Phones that answer neither show as "Guest N".
+- Some cheaper Wi-Fi chips can't enforce a guest limit or remove one guest. On those phones the session
+  still ends on time and data for everyone, but "Remove" is unavailable.
+- Xiaomi/Redmi/POCO (HyperOS/MIUI) hide Shizuku's "Allow" pop-up. Setup lifts the block over ADB, and if
+  the pop-up still doesn't show, it guides you to Shizuku → Authorized applications.
 
 See `docs/DEMO_SCRIPT.md` for the demo and the manual device-test checklist.

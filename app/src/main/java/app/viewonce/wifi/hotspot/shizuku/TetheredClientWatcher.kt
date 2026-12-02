@@ -23,7 +23,11 @@ internal class TetheredClientWatcher(private val context: Context) {
      * [onNames] receives lowercase MAC -> hostname; [onWifiIface] the Wi-Fi tethering interface
      * the system is actually using (e.g. "wlan1"). Returns an unregister function.
      */
-    fun register(onNames: (Map<String, String>) -> Unit, onWifiIface: (String) -> Unit = {}): () -> Unit {
+    fun register(
+        onNames: (Map<String, String>) -> Unit,
+        onWifiIface: (String) -> Unit = {},
+        onIps: (Map<String, String>) -> Unit = {},
+    ): () -> Unit {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) runCatching { HiddenApiBypass.addHiddenApiExemptions("") }
 
         val tmClass = Class.forName("android.net.TetheringManager")
@@ -39,6 +43,7 @@ internal class TetheredClientWatcher(private val context: Context) {
                 "onClientsChanged" -> {
                     runCatching { onNames(namesOf(args?.getOrNull(0))) }
                         .onFailure { Log.w(TAG, "couldn't read tethered clients", it) }
+                    runCatching { onIps(ipsOf(args?.getOrNull(0))) }
                     null
                 }
                 "onTetheredInterfacesChanged" -> {
@@ -81,6 +86,24 @@ internal class TetheredClientWatcher(private val context: Context) {
         }
         name?.let { Log.i(TAG, "tethering Wi-Fi interface: $it") }
         return name
+    }
+
+    /** MAC -> guest IPv4 (AddressInfo.getAddress() is a LinkAddress). */
+    private fun ipsOf(clients: Any?): Map<String, String> {
+        val out = mutableMapOf<String, String>()
+        (clients as? Collection<*>).orEmpty().forEach { c ->
+            c ?: return@forEach
+            val mac = runCatching { c.javaClass.getMethod("getMacAddress").invoke(c).toString().lowercase() }.getOrNull()
+                ?: return@forEach
+            val addresses = runCatching { c.javaClass.getMethod("getAddresses").invoke(c) as List<*> }.getOrDefault(emptyList<Any?>())
+            addresses.firstNotNullOfOrNull { a ->
+                runCatching {
+                    val la = a!!.javaClass.getMethod("getAddress").invoke(a) as android.net.LinkAddress
+                    (la.address as? java.net.Inet4Address)?.hostAddress
+                }.getOrNull()
+            }?.let { out[mac] = it }
+        }
+        return out
     }
 
     private fun namesOf(clients: Any?): Map<String, String> {

@@ -280,7 +280,8 @@ fun ShizukuSetupGuide(vm: MainViewModel, status: ShizukuStatus) {
     Column(Modifier.padding(top = 16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         if (status == ShizukuStatus.NEEDS_PERMISSION) {
             Text("Shizuku is running. Allow View-Once Wi-Fi to use it:", style = MaterialTheme.typography.bodyMedium)
-            Button(onClick = { vm.requestShizukuPermission() }, shape = RoundedCornerShape(14.dp)) {
+            // Goes through setup, which handles phones that hide Shizuku's pop-up (HyperOS/MIUI).
+            Button(onClick = { vm.openSetup(); vm.runSetup() }, shape = RoundedCornerShape(14.dp)) {
                 Icon(Icons.Rounded.Lock, null); Spacer(Modifier.width(8.dp)); Text("Allow access")
             }
             return@Column

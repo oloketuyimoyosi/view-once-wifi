@@ -43,6 +43,8 @@ sealed interface SetupState {
     data object NeedsWifi : SetupState
     /** One-time pairing. [portFound]: the "Pair with code" dialog is open and was found. */
     data class WaitingForPairingCode(val portFound: Boolean, val error: String? = null) : SetupState
+    /** Shizuku is running but hasn't let us in yet (HyperOS often hides its "Allow" pop-up). */
+    data class NeedsShizukuPermission(val xiaomi: Boolean) : SetupState
     data class Done(val message: String) : SetupState
     data class Failed(val message: String) : SetupState
 }
@@ -128,18 +130,35 @@ class ShizukuAutoSetup(private val context: Context, private val scope: Coroutin
                 }
             }
             _state.value = SetupState.Working("Starting Shizuku")
+            allowShizukuPopups(m)
             startShizukuOver(m)
             _state.value = SetupState.Working("Waiting for Shizuku")
             if (!waitForShizuku()) error("Shizuku didn't start. Open the Shizuku app once, then tap Try again.")
         }
         if (Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED) {
+            // Shizuku was already running: if we're paired, still lift the pop-up block over ADB.
+            if (isPaired && devOptionsOn()) runCatching {
+                enableWirelessDebuggingIfAllowed()
+                val m = AdbManager.get(context)
+                if (tryConnect(m, 6_000)) allowShizukuPopups(m)
+            }
             _state.value = SetupState.Working("Asking Shizuku for access. Tap Allow")
-            withContext(Dispatchers.Main) { runCatching { Shizuku.requestPermission(REQ_PERMISSION) } }
-            val granted = withTimeoutOrNull(60_000) {
-                while (Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED) delay(500)
+            askShizuku()
+            var granted = withTimeoutOrNull(12_000) {
+                while (Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED) delay(400)
                 true
             } ?: false
-            if (!granted) error("Shizuku is running, but access wasn't allowed. Tap Try again and choose Allow.")
+            if (!granted) {
+                // No pop-up appeared (HyperOS/MIUI blocks it). Show the two-tap way and keep
+                // watching, so setup carries on by itself the moment access is given.
+                _state.value = SetupState.NeedsShizukuPermission(isXiaomi())
+                granted = withTimeoutOrNull(15 * 60_000L) {
+                    while (Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED) delay(700)
+                    true
+                } ?: false
+                if (!granted) error("Shizuku is running, but View-Once Wi-Fi wasn't allowed yet. Open Shizuku → Authorized applications and switch View-Once Wi-Fi on.")
+                _state.value = SetupState.Working("Access allowed")
+            }
         }
         grantSelfSecureSettingsViaShizuku()
         _state.value = SetupState.Done("All set! Shizuku is running and View-Once Wi-Fi has full control.")
@@ -208,6 +227,27 @@ class ShizukuAutoSetup(private val context: Context, private val scope: Coroutin
         Log.i(TAG, "shizuku starter: ${out.takeLast(300)}")
     }
 
+    /** Asks Shizuku for access again (the "Ask again" button). */
+    fun askShizuku() {
+        android.os.Handler(android.os.Looper.getMainLooper()).post {
+            runCatching { if (Shizuku.pingBinder()) Shizuku.requestPermission(REQ_PERMISSION) }
+        }
+    }
+
+    /**
+     * MIUI/HyperOS stop apps opening windows from the background unless "Display pop-up windows
+     * while running in the background" (app-op 10021) is on, so Shizuku's "Allow" dialog never
+     * shows. Over ADB we can switch it on for Shizuku. Harmless no-ops on other phones.
+     */
+    private fun allowShizukuPopups(m: AdbManager) {
+        listOf(
+            "appops set $SHIZUKU_PKG 10021 allow",
+            "appops set $SHIZUKU_PKG SYSTEM_ALERT_WINDOW allow",
+            "cmd deviceidle whitelist +$SHIZUKU_PKG",
+            "cmd deviceidle whitelist +${context.packageName}",
+        ).forEach { cmd -> runCatching { m.shell(cmd) }.onFailure { Log.i(TAG, "$cmd: ${it.message}") } }
+    }
+
     private suspend fun waitForShizuku(): Boolean =
         withTimeoutOrNull(20_000) { while (!shizukuReady()) delay(500); true } ?: false
 
@@ -224,6 +264,10 @@ class ShizukuAutoSetup(private val context: Context, private val scope: Coroutin
         if (!canWriteSecureSettings()) return
         runCatching { Settings.Global.putInt(context.contentResolver, "adb_wifi_enabled", 1) }
             .onFailure { Log.w(TAG, "couldn't enable wireless debugging", it) }
+    }
+
+    fun isXiaomi(): Boolean = listOf(Build.MANUFACTURER, Build.BRAND).any {
+        it.equals("xiaomi", true) || it.equals("redmi", true) || it.equals("poco", true)
     }
 
     fun canWriteSecureSettings() =

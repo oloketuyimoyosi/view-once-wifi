@@ -18,6 +18,19 @@ class MainActivity : ComponentActivity() {
     private val vm: MainViewModel by viewModels()
     private var pendingQuickShare = false
 
+    // Ask once for notifications: the pairing code, session timer and "Shizuku stopped" alerts live there.
+    private val notifPermission =
+        registerForActivityResult(androidx.activity.result.contract.ActivityResultContracts.RequestPermission()) {}
+
+    private fun askNotificationsOnce() {
+        if (android.os.Build.VERSION.SDK_INT < 33) return
+        if (checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) == android.content.pm.PackageManager.PERMISSION_GRANTED) return
+        val prefs = getSharedPreferences("ui", MODE_PRIVATE)
+        if (prefs.getBoolean("asked_notifications", false)) return
+        prefs.edit().putBoolean("asked_notifications", true).apply()
+        notifPermission.launch(android.Manifest.permission.POST_NOTIFICATIONS)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
@@ -36,6 +49,7 @@ class MainActivity : ComponentActivity() {
             }
         }
         handle(intent)
+        askNotificationsOnce()
     }
 
     override fun onNewIntent(intent: Intent) {

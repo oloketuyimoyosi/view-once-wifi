@@ -22,6 +22,8 @@ data class HotspotConfig(
     val blockedMacs: Set<String> = emptySet(),
     /** SoftApConfiguration band bitmask (1 = 2.4 GHz, 2 = 5 GHz, 3 = either). null = don't change. */
     val band: Int? = null,
+    /** "Turn off hotspot automatically when no one is connected". null = don't change. */
+    val autoShutdown: Boolean? = null,
 ) {
     override fun toString(): String =
         "HotspotConfig(ssid=$ssid, passphrase=${if (passphrase == null) "none" else "***"}, " +

@@ -119,7 +119,9 @@ internal class SoftApBridge(private val binderFor: (String) -> IBinder = ::syste
             (cfg.javaClass.getMethod("getBlockedClientList").invoke(cfg) as List<MacAddress>).map { it.toString() }
         }.getOrDefault(emptyList())
         val band = runCatching { cfg.javaClass.getMethod("getBand").invoke(cfg) as Int }.getOrNull()
+        val autoOff = runCatching { cfg.javaClass.getMethod("isAutoShutdownEnabled").invoke(cfg) as Boolean }.getOrNull()
         return JSONObject()
+            .put("autoShutdown", autoOff ?: JSONObject.NULL)
             .put("band", band ?: JSONObject.NULL)
             .put("ssid", ssid ?: "")
             .put("passphrase", cfg.passphrase ?: JSONObject.NULL)
@@ -164,6 +166,15 @@ internal class SoftApBridge(private val binderFor: (String) -> IBinder = ::syste
             }.onFailure { Log.w("ViewOnce/Priv", "setBand unsupported", it) }
         }
 
+        // Idle auto-off: a guest phone that sleeps for a few minutes otherwise makes the hotspot
+        // switch itself off mid-session (seen after ~6 min with the host phone in a pocket).
+        if (json.has("autoShutdown") && !json.isNull("autoShutdown")) {
+            runCatching {
+                builderCls.getMethod("setAutoShutdownEnabled", Boolean::class.javaPrimitiveType)
+                    .invoke(b, json.getBoolean("autoShutdown"))
+            }.onFailure { Log.w("ViewOnce/Priv", "setAutoShutdownEnabled unsupported", it) }
+        }
+
         val cfg = builderCls.getMethod("build").invoke(b) as SoftApConfiguration
         val wm = wifiManager()
         val setter = wm.javaClass.methods.firstOrNull { it.name == "setSoftApConfiguration" }
@@ -181,8 +192,14 @@ internal class SoftApBridge(private val binderFor: (String) -> IBinder = ::syste
  * Starts/stops tethering through ITetheringConnector (the "tethering" binder service), which gives
  * guests real internet via the system's NAT/DHCP, unlike `cmd wifi start-softap`.
  */
-internal class TetheringBridge(private val binderFor: (String) -> IBinder = ::systemBinder) {
-    private val SHELL_PKG = "com.android.shell"
+internal class TetheringBridge(
+    private val binderFor: (String) -> IBinder = ::systemBinder,
+    /** The uid the tethering service will see (shell 2000, or root 0 under Sui/root). */
+    private val callerUid: () -> Int = { android.os.Process.myUid() },
+    /** Set when calling as the app itself (needs WRITE_SETTINGS app-op instead of shell rights). */
+    private val callerPkg: String? = null,
+) {
+    private val SHELL_PKG get() = callerPkg ?: if (callerUid() == 0) "root" else "com.android.shell"
     private val TETHERING_WIFI = 0
     private val LISTENER_DESCRIPTOR = "android.net.IIntResultListener"
 
@@ -239,16 +256,39 @@ internal class TetheringBridge(private val binderFor: (String) -> IBinder = ::sy
         return if (result[0] == 0) "" else "tethering error code ${result[0]}"
     }
 
+    /**
+     * Tries the request shapes different OEM builds accept. "Skip the carrier check" needs network-
+     * stack rights, which Samsung (One UI 7+) doesn't give the shell, so it answers 14; the plain
+     * request then goes through. Error 5 means the radio was still busy switching: wait and retry.
+     */
     fun start(): String {
+        val errors = mutableListOf<String>()
+        for (exempt in if (callerPkg != null) listOf(false) else listOf(true, false)) {
+            for (attempt in 0 until 3) {
+                val err = startOnce(exempt)
+                if (err.isEmpty()) return ""
+                errors += err
+                val busy = err.endsWith("code 5") || err.contains("no result")
+                if (!busy) break
+                Thread.sleep(1_500L * (attempt + 1))
+            }
+        }
+        return errors.distinct().joinToString(" / ")
+    }
+
+    private fun startOnce(exempt: Boolean): String {
         val reqCls = Class.forName("android.net.TetheringRequestParcel")
         val req = reqCls.getDeclaredConstructor().newInstance()
         fun set(name: String, value: Any?) = runCatching {
             reqCls.getDeclaredField(name).apply { isAccessible = true }.set(req, value)
         }
         set("tetheringType", TETHERING_WIFI)
-        set("exemptFromEntitlementCheck", true)
+        set("exemptFromEntitlementCheck", exempt)
         set("showProvisioningUi", false)
         set("connectivityScope", 1) // CONNECTIVITY_SCOPE_GLOBAL (Android 12+)
+        // Android 15+ (e.g. One UI 7): the request carries the caller.
+        set("uid", callerUid())
+        set("packageName", SHELL_PKG)
         return call("startTethering", req)
     }
 

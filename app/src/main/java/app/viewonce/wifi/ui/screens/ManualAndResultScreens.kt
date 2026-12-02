@@ -122,7 +122,7 @@ fun RestoredScreen(vm: MainViewModel) {
     val host by vm.hostState.collectAsStateWithLifecycle()
     val done = host as? HostState.Done ?: return
     val manual = done.manualRestore
-    if (manual != null) ManualRestore(vm, done.summary, manual) else Restored(vm, done.summary)
+    if (manual != null) ManualRestore(vm, done.summary, manual) else Restored(vm, done.summary, done.toggleHint)
 }
 
 @Composable
@@ -139,7 +139,7 @@ private fun SuccessMark(icon: ImageVector, color: Color) {
 }
 
 @Composable
-private fun Restored(vm: MainViewModel, summary: SessionSummary?) {
+private fun Restored(vm: MainViewModel, summary: SessionSummary?, toggleHint: Boolean? = null) {
     val context = LocalContext.current
     val original by vm.original.collectAsStateWithLifecycle()
     val ssid = summary?.originalSsid ?: original?.ssid ?: "your hotspot"
@@ -168,6 +168,22 @@ private fun Restored(vm: MainViewModel, summary: SessionSummary?) {
                         style = MaterialTheme.typography.labelLarge,
                         modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
                     )
+                }
+                if (toggleHint != null) {
+                    Spacer(Modifier.height(16.dp))
+                    Surface(shape = RoundedCornerShape(20.dp), color = AppTheme.extra.warning.copy(alpha = 0.16f), modifier = Modifier.fillMaxWidth()) {
+                        Column(Modifier.padding(16.dp)) {
+                            Text(
+                                if (toggleHint) "Turn your hotspot on" else "Turn your hotspot off",
+                                style = MaterialTheme.typography.titleSmall,
+                            )
+                            Text(
+                                "Your own name and password are back. This phone doesn't let apps flip the hotspot switch, so please do it in quick settings.",
+                                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            TextButton(onClick = { SystemIntents.openHotspotSettings(context) }) { Text("Open hotspot settings") }
+                        }
+                    }
                 }
                 Spacer(Modifier.height(28.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {

@@ -14,6 +14,8 @@ import kotlinx.coroutines.sync.withLock
 sealed interface RestoreResult {
     data object Restored : RestoreResult
     data object AlreadyClean : RestoreResult
+    /** Details restored, but this phone won't let us flip the hotspot switch: the user must. */
+    data class RestoredNeedsToggle(val turnOn: Boolean) : RestoreResult
     /** Manual-mode session: the user has to switch the hotspot back themselves. */
     data class NeedsManual(val original: HotspotConfig) : RestoreResult
     data class Failed(val message: String, val original: HotspotConfig) : RestoreResult
@@ -46,6 +48,7 @@ class RestoreManager(
             return@withLock RestoreResult.NeedsManual(record.original)
         }
         var lastError: Throwable? = null
+        var toggleNeeded: Boolean? = null
         for (attempt in 0 until maxAttempts) {
             try {
                 if (!backend.isAvailable()) throw BackendException("${backend.displayName} isn't running")
@@ -54,13 +57,20 @@ class RestoreManager(
                     backend.applyConfig(record.original)
                     // Best effort: never let this block getting the user's hotspot back.
                     runCatching { backend.setMeteringMode(false) }
+                    var toggle: Boolean? = null
                     if (Capability.START_STOP in backend.capabilities()) {
-                        if (turnOff) backend.stopHotspot()          // guests dropped, hotspot off
-                        else if (restartHotspot) backend.startHotspot() // restart: broadcasts the original SSID
+                        try {
+                            if (turnOff) backend.stopHotspot()          // guests dropped, hotspot off
+                            else if (restartHotspot) backend.startHotspot() // restart: broadcasts the original SSID
+                        } catch (e: app.viewonce.wifi.hotspot.HotspotToggleRequired) {
+                            toggle = e.turnOn
+                        }
                     }
+                    toggleNeeded = toggle
                     true
                 } ?: throw BackendException("${backend.displayName} didn't respond in time")
                 store.clearRecord()
+                toggleNeeded?.let { return@withLock RestoreResult.RestoredNeedsToggle(it) }
                 return@withLock RestoreResult.Restored
             } catch (c: CancellationException) {
                 throw c

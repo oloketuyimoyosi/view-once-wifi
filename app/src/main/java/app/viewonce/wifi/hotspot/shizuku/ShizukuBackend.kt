@@ -12,6 +12,7 @@ import app.viewonce.wifi.hotspot.Capability
 import app.viewonce.wifi.hotspot.Client
 import app.viewonce.wifi.hotspot.HotspotBackend
 import app.viewonce.wifi.hotspot.HotspotConfig
+import app.viewonce.wifi.hotspot.HotspotToggleRequired
 import app.viewonce.wifi.hotspot.Security
 import app.viewonce.wifi.hotspot.normalizeMac
 import kotlinx.coroutines.Dispatchers
@@ -178,6 +179,7 @@ class ShizukuBackend(private val context: android.content.Context) : HotspotBack
             maxClients = j.optInt("maxClients", 0),
             blockedMacs = (0 until blocked.length()).map { normalizeMac(blocked.getString(it)) }.toSet(),
             band = if (j.isNull("band") || !j.has("band")) null else j.getInt("band"),
+            autoShutdown = if (!j.has("autoShutdown") || j.isNull("autoShutdown")) null else j.getBoolean("autoShutdown"),
         ).takeIf { it.ssid.isNotEmpty() }
     }
 
@@ -189,6 +191,7 @@ class ShizukuBackend(private val context: android.content.Context) : HotspotBack
             .put("maxClients", config.maxClients)
             .put("blocked", JSONArray(config.blockedMacs.toList()))
         config.band?.let { json.put("band", it) }
+        config.autoShutdown?.let { json.put("autoShutdown", it) }
         val err = ops().applySoftApConfig(json.toString())
         if (err.isNotEmpty()) throw BackendException("Couldn't change hotspot settings: $err")
         lastApplied = config
@@ -198,17 +201,33 @@ class ShizukuBackend(private val context: android.content.Context) : HotspotBack
         val before = interfaces()
         // Restart so the new SSID/password take effect and every old client is dropped.
         runCatching { ops().stopTethering() }
-        delay(1_200)
-        val err = ops().startTethering()
+        waitForApState(setOf(AP_DISABLED, AP_FAILED), 6_000) // starting while it's still stopping = error 5
+        var err = startAnyRoute()
+        if (err.isEmpty() && waitForApState(setOf(AP_ENABLED, AP_FAILED), 10_000) == AP_FAILED) {
+            // Cheaper radios can't enforce a guest limit or block list and refuse to start with one.
+            // Start without them; the session still ends on time/data for everyone.
+            val cfg = lastApplied
+            if (cfg != null && (cfg.maxClients > 0 || cfg.blockedMacs.isNotEmpty())) {
+                DiagLog.log("Hotspot", "radio failed with client limits; retrying without them")
+                clientControlSupported = false
+                runCatching { applyConfig(cfg.copy(maxClients = 0, blockedMacs = emptySet())) }
+                runCatching { ops().stopTethering() }
+                waitForApState(setOf(AP_DISABLED, AP_FAILED), 4_000)
+                err = startAnyRoute()
+            } else err = "hotspot radio failed to start"
+        }
         if (err.isNotEmpty()) {
-            Log.w(TAG, "binder startTethering failed: $err; trying cmd wifi")
-            val cfg = lastApplied ?: throw BackendException("Hotspot start failed: $err")
+            DiagLog.log("Hotspot", "all tethering routes refused: $err; trying cmd wifi")
+            val cfg = lastApplied ?: throw HotspotToggleRequired(true, friendly(err))
             val sec = when (cfg.security) {
                 Security.OPEN -> "open"; Security.WPA3 -> "wpa3"; else -> "wpa2"
             }
             val pass = cfg.passphrase?.let { " " + ShellParsers.shellQuote(it) } ?: ""
             val (out, code) = exec("cmd wifi start-softap ${ShellParsers.shellQuote(cfg.ssid)} $sec$pass")
-            if (code != 0) throw BackendException("Hotspot start failed: $err / $out")
+            if (code != 0) {
+                DiagLog.log("Hotspot", "cmd wifi refused too (${out.lineSequence().firstOrNull()?.take(120)})")
+                throw HotspotToggleRequired(true, friendly(err))
+            }
             lastWarning = "Started via `cmd wifi` fallback: guests may not get internet on this device."
         }
         iface = detectInterface(before)
@@ -217,11 +236,77 @@ class ShizukuBackend(private val context: android.content.Context) : HotspotBack
         DiagLog.log("Data", "hotspot started, interface=$iface")
     }
 
+    /** False once this phone's radio has refused a guest limit / block list. */
+    @Volatile var clientControlSupported = true
+        private set
+
+    /**
+     * Route 1: Shizuku (shell identity). Route 2: the app itself, allowed through the WRITE_SETTINGS
+     * app-op that Shizuku grants us: Samsung refuses some shell requests that it accepts this way.
+     */
+    private suspend fun startAnyRoute(): String {
+        val viaShell = ops().startTethering()
+        if (viaShell.isEmpty()) return ""
+        DiagLog.log("Hotspot", "shell tethering refused: $viaShell; trying as the app")
+        val viaApp = runCatching { ensureWriteSettings(); appTether.start() }.getOrElse { describeError(it) }
+        if (viaApp.isEmpty()) return ""
+        DiagLog.log("Hotspot", "app tethering refused: $viaApp")
+        return "$viaShell / $viaApp"
+    }
+
+    private val appTether by lazy {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) runCatching { HiddenApiBypass.addHiddenApiExemptions("") }
+        TetheringBridge(::systemBinder, { android.os.Process.myUid() }, packageName)
+    }
+
+    private suspend fun ensureWriteSettings() {
+        if (android.provider.Settings.System.canWrite(context)) return
+        exec("appops set $packageName WRITE_SETTINGS allow")
+    }
+
+    private suspend fun apState(): Int = runCatching {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) runCatching { HiddenApiBypass.addHiddenApiExemptions("") }
+        val wm = context.applicationContext.getSystemService(android.net.wifi.WifiManager::class.java)
+        wm.javaClass.getMethod("getWifiApState").invoke(wm) as Int
+    }.getOrDefault(-1)
+
+    /** Polls until the hotspot reaches one of [targets]; returns the last state seen. */
+    private suspend fun waitForApState(targets: Set<Int>, timeoutMs: Long): Int {
+        val end = System.currentTimeMillis() + timeoutMs
+        var st = apState()
+        while (st !in targets && st != -1 && System.currentTimeMillis() < end) {
+            delay(250); st = apState()
+        }
+        return st
+    }
+
+    private fun friendly(raw: String): String = when {
+        raw.contains("code 14") -> "this phone blocked the hotspot request"
+        raw.contains("code 5") -> "the Wi-Fi radio was busy"
+        raw.contains("code 3") -> "this phone doesn't allow hotspot sharing right now"
+        else -> raw.take(120)
+    }
+
     override suspend fun stopHotspot() = withContext(Dispatchers.IO) {
-        val err = ops().stopTethering()
+        var err = ops().stopTethering()
+        if (err.isNotEmpty()) {
+            err = runCatching { ensureWriteSettings(); appTether.stop() }.getOrElse { describeError(it) }
+        }
         if (err.isNotEmpty()) exec("cmd wifi stop-softap")
+        if (waitForApState(setOf(AP_DISABLED, AP_FAILED), 6_000) in setOf(AP_ENABLED, AP_ENABLING)) {
+            DiagLog.log("Hotspot", "couldn't switch the hotspot off: $err")
+            throw HotspotToggleRequired(false, friendly(err))
+        }
         Unit
     }
+
+    /** WifiManager.getWifiApState() (system API, needs only ACCESS_WIFI_STATE): 13 = enabled. */
+    override suspend fun isHotspotOn(): Boolean? = runCatching {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) runCatching { HiddenApiBypass.addHiddenApiExemptions("") }
+        val wm = context.applicationContext.getSystemService(android.net.wifi.WifiManager::class.java)
+        val state = wm.javaClass.getMethod("getWifiApState").invoke(wm) as Int
+        state == 13 || state == 12 // ENABLED or ENABLING
+    }.getOrNull()
 
     private suspend fun interfaces(): Set<String> =
         runCatching { exec("ls /sys/class/net").first.lines().map { it.trim() }.filter { it.isNotEmpty() }.toSet() }
@@ -268,11 +353,39 @@ class ShizukuBackend(private val context: android.content.Context) : HotspotBack
     override fun connectedClients(): Flow<List<Client>> = kotlinx.coroutines.flow.callbackFlow {
         // Device names come from a second source (tethering/DHCP); merge them into every emission.
         var names: Map<String, String> = emptyMap()
+        var ips: Map<String, String> = emptyMap()
+        val mdns = java.util.concurrent.ConcurrentHashMap<String, String>()
+        val mdnsTries = java.util.concurrent.ConcurrentHashMap<String, Int>()
         var lastMacs: List<String>? = null
+        fun nameOf(mac: String) = prettyHostname(names[mac]) ?: prettyHostname(mdns[mac])
         fun emit(macs: List<String>) {
             lastMacs = macs
             val blocked = lastApplied?.blockedMacs ?: emptySet()
-            trySend(macs.filter { it !in blocked }.map { Client(mac = it, name = prettyHostname(names[it])) })
+            trySend(macs.filter { it !in blocked }.map { Client(mac = it, name = nameOf(it)) })
+        }
+        // Guests that sent no DHCP name (iPhones with a private address): ask them over mDNS.
+        val namer = launch(Dispatchers.IO) {
+            while (true) {
+                val missing = lastMacs.orEmpty().filter { nameOf(it) == null && (mdnsTries[it] ?: 0) < 6 }
+                var found = false
+                // Some phones don't report guest IPs to the tethering callback: use the ARP table.
+                var neigh: Map<String, String>? = null
+                for (mac in missing) {
+                    val ip = ips[mac] ?: run {
+                        if (neigh == null) neigh = runCatching {
+                            ShellParsers.parseIpNeigh(exec("ip neigh show").first).associate { it.mac to it.ip }
+                        }.getOrDefault(emptyMap())
+                        neigh!![mac]
+                    } ?: continue
+                    mdnsTries[mac] = (mdnsTries[mac] ?: 0) + 1
+                    MdnsNames.lookup(ip)?.let { n ->
+                        DiagLog.log("Names", "mDNS name for a guest: ${n.substringBefore('.')}")
+                        mdns[mac] = n; found = true
+                    }
+                }
+                if (found) lastMacs?.let { emit(it) }
+                delay(if (missing.isEmpty()) 5_000 else 10_000)
+            }
         }
 
         val unregisterNames = runCatching {
@@ -281,6 +394,7 @@ class ShizukuBackend(private val context: android.content.Context) : HotspotBack
                     names = n
                     lastMacs?.let { emit(it) }
                 },
+                onIps = { m -> ips = m },
                 // The system's own answer beats any guessing from interface names/addresses.
                 onWifiIface = { name ->
                     if (iface != name) {
@@ -303,7 +417,7 @@ class ShizukuBackend(private val context: android.content.Context) : HotspotBack
                 delay(2_000)
             }
         } else null
-        awaitClose { unregister?.invoke(); unregisterNames?.invoke(); poller?.cancel() }
+        awaitClose { unregister?.invoke(); unregisterNames?.invoke(); poller?.cancel(); namer.cancel() }
     }
 
     private suspend fun pollClients(): List<Client> {
@@ -327,6 +441,7 @@ class ShizukuBackend(private val context: android.content.Context) : HotspotBack
 
     override suspend fun blockClient(mac: String) {
         val cfg = lastApplied ?: throw BackendException("No active temporary config")
+        if (!clientControlSupported) throw BackendException("This phone's Wi-Fi chip can't remove one guest")
         applyConfig(cfg.copy(blockedMacs = cfg.blockedMacs + normalizeMac(mac)))
         // Belt and braces: drop the neighbour entry so the kicked device can't keep a stale route.
         runCatching { currentIface()?.let { exec("ip neigh flush dev $it lladdr $mac") } }
@@ -450,6 +565,10 @@ class ShizukuBackend(private val context: android.content.Context) : HotspotBack
     }
 
     companion object {
+        private const val AP_DISABLED = 11
+        private const val AP_ENABLING = 12
+        private const val AP_ENABLED = 13
+        private const val AP_FAILED = 14
         const val ID = "shizuku"
         private const val TAG = "ViewOnce/Shizuku"
         private const val BIND_TIMEOUT_MS = 25_000L

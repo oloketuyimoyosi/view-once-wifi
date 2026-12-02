@@ -26,7 +26,8 @@ import kotlinx.coroutines.sync.withLock
 
 sealed interface HostState {
     data object Idle : HostState
-    data class Starting(val plan: SessionPlan, val step: String) : HostState
+    /** [userAction]: waiting for the user to flip the hotspot switch (phones that refuse us). */
+    data class Starting(val plan: SessionPlan, val step: String, val userAction: Boolean = false) : HostState
     data class Live(
         val session: SessionState,
         val backendId: String,
@@ -40,7 +41,12 @@ sealed interface HostState {
     }
     data class Restoring(val session: SessionState?) : HostState
     /** [manualRestore] non-null: the user must switch their hotspot back by hand. */
-    data class Done(val summary: SessionSummary?, val manualRestore: HotspotConfig?) : HostState
+    data class Done(
+        val summary: SessionSummary?,
+        val manualRestore: HotspotConfig?,
+        /** Phone refused to flip the switch at the end: true = "turn it on", false = "turn it off". */
+        val toggleHint: Boolean? = null,
+    ) : HostState
     data class RestoreFailed(val summary: SessionSummary?, val error: String, val original: HotspotConfig?) : HostState
     data class StartFailed(val error: String) : HostState
 
@@ -141,10 +147,17 @@ class SessionController(
             ?: live?.also { store.saveOriginal(it) }
             ?: throw BackendException("Add your hotspot name and password first (Settings → Your hotspot).")
         // Remember the user's own band so it comes back exactly as it was.
-        val original = savedOriginal.copy(band = live?.band ?: savedOriginal.band)
+        val original = savedOriginal.copy(
+            band = live?.band ?: savedOriginal.band,
+            autoShutdown = live?.autoShutdown ?: savedOriginal.autoShutdown,
+        )
         val baseTemp = customTemp?.copy(maxClients = plan.guestLimit)
             ?: generator.temporaryConfig(ssidPrefix(), plan.guestLimit)
-        val temp = baseTemp.copy(band = if (guestBand24()) app.viewonce.wifi.hotspot.BAND_2GHZ else original.band)
+        val temp = baseTemp.copy(
+            band = if (guestBand24()) app.viewonce.wifi.hotspot.BAND_2GHZ else original.band,
+            // Stay up for the whole session even while guests' phones sleep; restored at the end.
+            autoShutdown = if (original.autoShutdown != null) false else null,
+        )
         app.viewonce.wifi.DiagLog.log("Session", "start: guests=${plan.guestLimit}, your band=${original.band}, guest band=${temp.band}")
         if (temp.ssid == original.ssid) throw BackendException("The temporary name must be different from your own hotspot name.")
 
@@ -160,7 +173,13 @@ class SessionController(
             .onFailure { android.util.Log.w("ViewOnce/Session", "metering mode unavailable: ${it.message}") }
         if (Capability.START_STOP in caps) {
             _state.value = HostState.Starting(plan, "Turning the hotspot on")
-            b.startHotspot()
+            try {
+                b.startHotspot()
+            } catch (e: app.viewonce.wifi.hotspot.HotspotToggleRequired) {
+                // This phone won't let us flip the switch: the guest settings are applied, so the
+                // user switches the hotspot on (off and on, if it was already on) and we carry on.
+                waitForUserToggle(b, plan)
+            }
         }
 
         val r = rules()
@@ -182,6 +201,28 @@ class SessionController(
         // The start is done; the session loop must not be bound by the start timeout.
         scope.launch { runLoopGuarded(b, caps) }.also { loopJob = it }
         Unit
+    }
+
+    private val userToggled = MutableStateFlow(false)
+
+    /** "It's on" button, for phones where we can't read the hotspot state. */
+    fun confirmUserToggle() { userToggled.value = true }
+
+    private suspend fun waitForUserToggle(b: HotspotBackend, plan: SessionPlan) {
+        userToggled.value = false
+        val wasOn = b.isHotspotOn() == true
+        _state.value = HostState.Starting(
+            plan,
+            if (wasOn) "Turn your hotspot off, then on again" else "Turn your hotspot on",
+            userAction = true,
+        )
+        app.viewonce.wifi.DiagLog.log("Hotspot", "waiting for the user to switch the hotspot on (was on: $wasOn)")
+        if (wasOn) {
+            while (!userToggled.value && b.isHotspotOn() != false) delay(700)
+        }
+        while (!userToggled.value && b.isHotspotOn() != true) delay(700)
+        delay(1_500) // let the access point settle
+        _state.value = HostState.Starting(plan, "Hotspot is on")
     }
 
     private suspend fun runLoopGuarded(b: HotspotBackend, caps: Set<Capability>) {
@@ -243,6 +284,7 @@ class SessionController(
         )
         _state.value = when (val r = restoreManager.restoreIfNeeded(turnOff = turnOff)) {
             RestoreResult.Restored, RestoreResult.AlreadyClean -> HostState.Done(summary, null)
+            is RestoreResult.RestoredNeedsToggle -> HostState.Done(summary, null, toggleHint = r.turnOn)
             is RestoreResult.NeedsManual -> HostState.Done(summary, r.original)
             is RestoreResult.Failed -> HostState.RestoreFailed(summary, r.message, r.original)
         }
@@ -362,6 +404,7 @@ class SessionController(
 
     private fun restoreResultToState(r: RestoreResult, summary: SessionSummary?): HostState = when (r) {
         RestoreResult.Restored -> if (summary != null) HostState.Done(summary, null) else HostState.Idle
+        is RestoreResult.RestoredNeedsToggle -> HostState.Done(summary, null, toggleHint = r.turnOn)
         RestoreResult.AlreadyClean -> if (summary != null) HostState.Done(summary, null) else HostState.Idle
         is RestoreResult.NeedsManual -> HostState.Done(summary, r.original)
         is RestoreResult.Failed -> HostState.RestoreFailed(summary, r.message, r.original)
@@ -369,6 +412,6 @@ class SessionController(
 
     companion object {
         /** Upper bound for connect + apply + hotspot start; past this the user gets an error, not a spinner. */
-        const val START_TIMEOUT_MS = 90_000L
+        const val START_TIMEOUT_MS = 5 * 60_000L // includes time for the user to flip the switch
     }
 }

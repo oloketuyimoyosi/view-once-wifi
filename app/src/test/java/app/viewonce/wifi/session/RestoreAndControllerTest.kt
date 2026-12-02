@@ -308,4 +308,21 @@ class RestoreAndControllerTest {
         assertEquals("Home", backend.systemConfig.ssid)
         assertEquals(3, backend.systemConfig.band)          // and put back afterwards
     }
+
+    @Test fun hotspotStaysOnWhileGuestsSleepAndYourAutoOffComesBack() = runTest {
+        val backend = TestBackend(systemConfig = HotspotConfig("Home", "home-password", autoShutdown = true))
+        val store = InMemorySessionStore(original = HotspotConfig("Home", "home-password"))
+        val c = SessionController(
+            scope = backgroundScope, store = store,
+            restoreManager = RestoreManager(store, { backend }, sleep = {}),
+            selectBackend = { backend }, rules = { RulesConfig(spikeEnabled = false) },
+            ssidPrefix = { "ViewOnce" }, clock = { testScheduler.currentTime },
+        )
+        c.start(SessionPlan("data", 5, 30, 1))
+        runCurrent()
+        assertEquals(false, backend.systemConfig.autoShutdown)      // no idle auto-off mid-session
+        assertEquals(true, store.record!!.original.autoShutdown)
+        c.endForEveryone(); settle()
+        assertEquals(true, backend.systemConfig.autoShutdown)       // your setting is back
+    }
 }

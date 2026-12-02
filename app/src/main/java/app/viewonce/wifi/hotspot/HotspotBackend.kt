@@ -38,6 +38,9 @@ interface HotspotBackend {
      */
     suspend fun setMeteringMode(session: Boolean) {}
 
+    /** Is the hotspot currently on? null = unknown. */
+    suspend fun isHotspotOn(): Boolean? = null
+
     /** rx+tx bytes on the hotspot interface, or null if unreadable. */
     suspend fun interfaceBytes(): Long?
 
@@ -45,4 +48,11 @@ interface HotspotBackend {
     suspend fun perClientBytes(): Map<String, Long>?
 }
 
-class BackendException(message: String, cause: Throwable? = null) : Exception(message, cause)
+open class BackendException(message: String, cause: Throwable? = null) : Exception(message, cause)
+
+/**
+ * The phone refused to switch the hotspot on/off for us (some Samsung, itel, Tecno builds). The
+ * configuration is applied; the user just has to flip the hotspot switch themselves.
+ */
+class HotspotToggleRequired(val turnOn: Boolean, detail: String) :
+    BackendException(if (turnOn) "Please switch your hotspot on ($detail)" else "Please switch your hotspot off ($detail)")
