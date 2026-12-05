@@ -257,6 +257,7 @@ class ShizukuAutoSetup(private val context: Context, private val scope: Coroutin
                 .onFailure { Log.w(TAG, "pair failed", it) }
                 .getOrDefault(false)
             if (ok) {
+                prefs.edit().putBoolean("paired", true).apply()
                 PairingNotification.cancel(context)
                 return
             }
@@ -273,20 +274,84 @@ class ShizukuAutoSetup(private val context: Context, private val scope: Coroutin
     /** Can we bring Shizuku back with no user input once Wi-Fi is around? */
     val canAutoRestart: Boolean get() = isPaired && canWriteSecureSettings()
 
-    private fun tryConnect(m: AdbManager, timeoutMs: Long): Boolean = try {
+    private fun tryConnect(m: AdbManager, timeoutMs: Long): Boolean {
         // A connection can look open but be dead (it then swallows commands forever): check it.
-        if (m.isConnected && !m.isAlive()) {
-            DiagLog.log("Setup", "ADB connection was stale; reconnecting")
-            runCatching { m.disconnect() }
+        try {
+            if (m.isConnected && !m.isAlive()) {
+                DiagLog.log("Setup", "ADB connection was stale; reconnecting")
+                runCatching { m.disconnect() }
+            }
+            if (m.isConnected) return markPaired()
+        } catch (t: Throwable) {
+            Log.i(TAG, "connection check failed: ${t.message}")
         }
-        (m.isConnected || m.connectTls(context, timeoutMs)).also { ok ->
-            if (ok && !isPaired) prefs.edit().putBoolean("paired", true).apply()
+        val viaMdns = try {
+            m.connectTls(context, timeoutMs)
+        } catch (e: AdbPairingRequiredException) {
+            return false
+        } catch (t: Throwable) {
+            Log.i(TAG, "connect failed: ${t.message}")
+            false
         }
-    } catch (e: AdbPairingRequiredException) {
-        false
-    } catch (t: Throwable) {
-        Log.i(TAG, "connect failed: ${t.message}")
-        false
+        if (viaMdns) return markPaired()
+        // Some phones (e.g. HyperOS 2) never announce Wireless debugging's port over mDNS.
+        // Once paired, find the port ourselves by scanning our own phone's local ports.
+        if (!isPaired) return false
+        return connectByPortScan(m) && markPaired()
+    }
+
+    private fun markPaired(): Boolean {
+        if (!isPaired) prefs.edit().putBoolean("paired", true).apply()
+        return true
+    }
+
+    /** Finds Wireless debugging's TLS port on 127.0.0.1 and connects to it. */
+    private fun connectByPortScan(m: AdbManager): Boolean {
+        val open = openLocalPorts()
+        DiagLog.log("Setup", "mDNS gave no port; local scan found ${open.size} open: ${open.take(8)}")
+        if (open.isEmpty()) return false
+        val last = prefs.getInt(KEY_ADB_PORT, -1)
+        val ordered = (if (last in open) listOf(last) else emptyList()) + open.filter { it != last }
+        for (port in ordered.take(MAX_PORTS_TO_TRY)) {
+            try {
+                if (m.connect(LOCALHOST, port)) {
+                    prefs.edit().putInt(KEY_ADB_PORT, port).apply()
+                    DiagLog.log("Setup", "connected to Wireless debugging on port $port (scan)")
+                    return true
+                }
+            } catch (e: AdbPairingRequiredException) {
+                // That's adbd, but it doesn't trust our key (pairing was reset): pair again.
+                runCatching { m.disconnect() }
+                prefs.edit().putBoolean("paired", false).apply()
+                return false
+            } catch (t: Throwable) {
+                Log.i(TAG, "port $port isn't Wireless debugging: ${t.message}")
+                runCatching { m.disconnect() }
+            }
+        }
+        return false
+    }
+
+    /** Open TCP ports on 127.0.0.1 in the kernel's ephemeral range (where adbd's random port lands). */
+    private fun openLocalPorts(): List<Int> {
+        val found = java.util.concurrent.ConcurrentSkipListSet<Int>()
+        val pool = java.util.concurrent.Executors.newFixedThreadPool(SCAN_THREADS)
+        try {
+            (SCAN_FROM..SCAN_TO).chunked(500).map { chunk ->
+                pool.submit {
+                    for (p in chunk) {
+                        try {
+                            java.net.Socket().use { it.connect(java.net.InetSocketAddress(LOCALHOST, p), 150) }
+                            found += p
+                        } catch (_: Throwable) {
+                        }
+                    }
+                }
+            }.forEach { runCatching { it.get(30, java.util.concurrent.TimeUnit.SECONDS) } }
+        } finally {
+            pool.shutdownNow()
+        }
+        return found.toList()
     }
 
     private fun startShizukuOver(m: AdbManager) {
@@ -387,6 +452,12 @@ class ShizukuAutoSetup(private val context: Context, private val scope: Coroutin
     companion object {
         private const val TAG = "ViewOnce/Setup"
         private const val ENGINE_WAIT_MS = 20_000L
+        private const val LOCALHOST = "127.0.0.1"
+        private const val KEY_ADB_PORT = "adb_port"
+        private const val SCAN_FROM = 30_000 // Linux ephemeral range starts at 32768; a little margin
+        private const val SCAN_TO = 65_535
+        private const val SCAN_THREADS = 48
+        private const val MAX_PORTS_TO_TRY = 6
         const val XIAOMI_RESTRICTED_DONE = "All set! One more thing for Xiaomi/Redmi: in Developer options, turn on " +
             "“USB debugging (Security settings)” and run setup once more. Then full control can come back by itself after a restart."
         const val SHIZUKU_PKG = SystemIntents.SHIZUKU_PACKAGE

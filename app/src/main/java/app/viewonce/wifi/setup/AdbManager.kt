@@ -42,6 +42,8 @@ class AdbManager private constructor(context: Context) : AbsAdbConnectionManager
 
     init {
         setApi(Build.VERSION.SDK_INT)
+        // Bound connect() so trying a port that isn't Wireless debugging can't hang setup.
+        setTimeout(10, java.util.concurrent.TimeUnit.SECONDS)
         val keyFile = File(context.filesDir, "adb_key")
         val certFile = File(context.filesDir, "adb_cert")
         val loaded = runCatching {

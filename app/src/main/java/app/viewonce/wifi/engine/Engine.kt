@@ -160,7 +160,13 @@ class EngineProvider : ContentProvider() {
 
 /** Builds the shell command that starts the engine (run over Wireless debugging or from a PC). */
 object EngineStarter {
-    /** One shell line: stops any older engine, then starts ours detached from the shell. */
+    /**
+     * One shell line: stops any older engine, then starts ours detached from the shell.
+     * - No `nohup`: some phones (HyperOS 2) only have a shell alias by that name, which fails in
+     *   scripts. `setsid` already detaches us, and the engine ignores SIGHUP itself.
+     * - `sleep 2` at the end: some adbd versions kill everything the shell started as soon as the
+     *   shell exits, before `setsid` has moved the engine into its own session.
+     */
     fun command(context: Context): String {
         val apk = context.applicationInfo.sourceDir
         val uid = context.applicationInfo.uid
@@ -168,8 +174,8 @@ object EngineStarter {
         val proc = EngineProtocol.PROCESS_NAME
         return "for p in \$(pidof $proc 2>/dev/null); do kill \$p; done; " +
             "S=\$(command -v setsid); " +
-            "CLASSPATH=${ShellParsers.shellQuote(apk)} nohup \$S app_process /system/bin --nice-name=$proc " +
-            "${EngineMain::class.java.name} $uid $pkg ${BuildConfig.VERSION_CODE} </dev/null >/dev/null 2>&1 &"
+            "CLASSPATH=${ShellParsers.shellQuote(apk)} \$S app_process /system/bin --nice-name=$proc " +
+            "${EngineMain::class.java.name} $uid $pkg ${BuildConfig.VERSION_CODE} </dev/null >/dev/null 2>&1 & sleep 2"
     }
 
     /**

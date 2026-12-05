@@ -97,7 +97,7 @@ binder to the app's `EngineProvider` (exported, guarded by `INTERACT_ACROSS_USER
 shell/root) and re-sends it whenever the app process restarts. The app wraps system-service binders
 (`EngineBinderWrapper`, like `ShizukuBinderWrapper`), so every privileged call above works unchanged.
 The engine only accepts calls from the app's UID, and quits when the app is uninstalled. It is detached
-(`setsid`, `nohup`, SIGHUP ignored), so it keeps running when Wi-Fi or Wireless debugging goes off,
+(`setsid`, SIGHUP ignored), so it keeps running when Wi-Fi or Wireless debugging goes off,
 until the phone restarts. If Shizuku is already running with access, setup starts the engine through it.
 PC start: `adb shell sh /sdcard/Android/data/app.viewonce.wifi/files/start.sh` (Settings → Start from a PC).
 
