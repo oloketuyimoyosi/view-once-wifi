@@ -12,11 +12,14 @@ class BackendRegistry(
 
     fun byId(id: String?): HotspotBackend? = all.firstOrNull { it.id == id }
 
+    /**
+     * Manual mode only when the user chose it. If full control is off, we say so instead of quietly
+     * switching to manual mode, which left people's own hotspot renamed.
+     */
     suspend fun select(preference: String): HotspotBackend = when (preference) {
         ManualBackend.ID -> manual
         FakeBackend.ID -> demo
-        ShizukuBackend.ID -> if (shizuku.isAvailable()) shizuku else manual
-        else -> if (shizuku.isAvailable()) shizuku else manual
+        else -> if (shizuku.isAvailable()) shizuku else throw BackendException(ShizukuBackend.NOT_RUNNING)
     }
 
     companion object { const val AUTO = "auto" }

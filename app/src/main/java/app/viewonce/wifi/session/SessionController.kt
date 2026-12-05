@@ -110,7 +110,7 @@ class SessionController(
             } catch (e: Throwable) {
                 if (e.isRealCancellation()) throw e
                 val message = if (e is kotlinx.coroutines.TimeoutCancellationException) {
-                    "Starting took too long. Check that Shizuku is running, then try again."
+                    "Starting took too long. Check that full control is on (home screen), then try again."
                 } else e.message ?: "Couldn't start sharing"
                 // Anything already changed must be put back before we report the failure.
                 if (hotspotTouched) {

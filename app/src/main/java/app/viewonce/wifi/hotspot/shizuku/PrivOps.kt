@@ -26,29 +26,33 @@ internal interface PrivOps {
 }
 
 /**
- * Direct route: system binders are wrapped with [ShizukuBinderWrapper], so every transaction is
- * forwarded by the Shizuku server and executed with its (shell/root) identity. Shell commands use
- * Shizuku's remote process. No helper process, so it doesn't depend on the Shizuku *app* being
- * awake, which MIUI/HyperOS and other aggressive OEM battery managers often prevent.
+ * Who carries our privileged calls: the built-in engine (default) or Shizuku (if the user has it).
+ * Both forward system-service binder transactions with their shell/root identity and run shell
+ * commands; everything above this works the same either way.
  */
-internal class DirectOps : PrivOps {
-    override val route = "direct (ShizukuBinderWrapper)"
+internal interface PrivChannel {
+    val route: String
+    fun uid(): Int
+    fun wrap(binder: IBinder): IBinder
+    /** `sh -c` output followed by a final "__exit=<code>" line. */
+    fun exec(command: String): String
+}
 
-    init {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            runCatching { HiddenApiBypass.addHiddenApiExemptions("") }
-                .onFailure { Log.w(TAG, "hidden API exemption failed", it) }
-        }
+internal object EngineChannel : PrivChannel {
+    override val route = "built-in engine"
+    override fun uid(): Int = app.viewonce.wifi.engine.Engine.remoteUid
+    override fun wrap(binder: IBinder): IBinder = app.viewonce.wifi.engine.Engine.wrap(binder)
+    override fun exec(command: String): String = try {
+        app.viewonce.wifi.engine.Engine.exec(command)
+    } catch (t: Throwable) {
+        "${t.javaClass.simpleName}: ${t.message}\n__exit=127"
     }
+}
 
-    private val binderFor: (String) -> IBinder = { name ->
-        val raw = SystemServiceHelper.getSystemService(name) ?: error("system service '$name' not found")
-        ShizukuBinderWrapper(raw)
-    }
-    private val softAp = SoftApBridge(binderFor)
-    private val tether = TetheringBridge(binderFor, callerUid = { runCatching { Shizuku.getUid() }.getOrDefault(2000) })
-
+internal object ShizukuChannel : PrivChannel {
+    override val route = "Shizuku"
     override fun uid(): Int = Shizuku.getUid()
+    override fun wrap(binder: IBinder): IBinder = ShizukuBinderWrapper(binder)
 
     override fun exec(command: String): String = try {
         val p = newProcess(arrayOf("sh", "-c", command))
@@ -72,6 +76,42 @@ internal class DirectOps : PrivOps {
         "${t.javaClass.simpleName}: ${t.message}\n__exit=127"
     }
 
+    /** Shizuku.newProcess is private in API 13 but still the supported remote-process entry. */
+    private fun newProcess(cmd: Array<String>): Process {
+        val m = Shizuku::class.java.getDeclaredMethod(
+            "newProcess", Array<String>::class.java, Array<String>::class.java, String::class.java,
+        )
+        m.isAccessible = true
+        return m.invoke(null, cmd, null, null) as Process
+    }
+}
+
+/** Looks up a system service binder from the app process (hidden API, allowed via the bypass). */
+internal fun appSystemBinder(name: String): IBinder =
+    SystemServiceHelper.getSystemService(name) ?: error("system service '$name' not found")
+
+/**
+ * Direct route: system binders are wrapped by the [channel], so every transaction is executed with
+ * its (shell/root) identity. No helper process of our own is needed.
+ */
+internal class DirectOps(private val channel: PrivChannel) : PrivOps {
+    override val route = "direct (${channel.route})"
+
+    init {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            runCatching { HiddenApiBypass.addHiddenApiExemptions("") }
+                .onFailure { Log.w(TAG, "hidden API exemption failed", it) }
+        }
+    }
+
+    private val binderFor: (String) -> IBinder = { name -> channel.wrap(appSystemBinder(name)) }
+    private val softAp = SoftApBridge(binderFor)
+    private val tether = TetheringBridge(binderFor, callerUid = { channel.uid().takeIf { it >= 0 } ?: 2000 })
+
+    override fun uid(): Int = channel.uid()
+
+    override fun exec(command: String): String = channel.exec(command)
+
     override fun readSoftApConfig(): String = try {
         softAp.toJson(softAp.current()).toString()
     } catch (t: Throwable) {
@@ -89,15 +129,6 @@ internal class DirectOps : PrivOps {
 
     companion object {
         private const val TAG = "ViewOnce/Direct"
-
-        /** Shizuku.newProcess is private in API 13 but still the supported remote-process entry. */
-        private fun newProcess(cmd: Array<String>): Process {
-            val m = Shizuku::class.java.getDeclaredMethod(
-                "newProcess", Array<String>::class.java, Array<String>::class.java, String::class.java,
-            )
-            m.isAccessible = true
-            return m.invoke(null, cmd, null, null) as Process
-        }
     }
 }
 

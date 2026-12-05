@@ -3,6 +3,8 @@ package app.viewonce.wifi.setup
 import android.content.Context
 import android.os.Build
 import io.github.muntashirakon.adb.AbsAdbConnectionManager
+import io.github.muntashirakon.adb.AdbStream
+import java.io.IOException
 import android.sun.security.x509.AlgorithmId
 import android.sun.security.x509.CertificateAlgorithmId
 import android.sun.security.x509.CertificateExtensions
@@ -81,11 +83,51 @@ class AdbManager private constructor(context: Context) : AbsAdbConnectionManager
     override fun getCertificate(): Certificate = crt
     override fun getDeviceName(): String = "View-Once Wi-Fi"
 
-    /** Runs a shell command over the ADB connection and returns its output. */
-    fun shell(command: String): String =
-        openStream("shell:$command").use { s -> s.openInputStream().bufferedReader().readText() }
+    /**
+     * Runs a shell command over the ADB connection and returns its output.
+     *
+     * Never waits forever: a connection that went stale (Wi-Fi changed, Wireless debugging restarted,
+     * a PC plugged in) can accept a command and then never answer. After [timeoutMs] the stream is
+     * closed and, if [dropOnTimeout], the connection too, so the next connect starts fresh.
+     */
+    fun shell(command: String, timeoutMs: Long = SHELL_TIMEOUT_MS, dropOnTimeout: Boolean = true): String {
+        val out = StringBuilder()
+        var stream: AdbStream? = null
+        var failure: Throwable? = null
+        val worker = Thread({
+            try {
+                val s = openStream("shell:$command")
+                stream = s
+                val reader = s.openInputStream().bufferedReader()
+                val buf = CharArray(4096)
+                while (true) {
+                    val n = reader.read(buf)
+                    if (n < 0) break
+                    synchronized(out) { out.append(buf, 0, n) }
+                }
+            } catch (t: Throwable) {
+                failure = t
+            }
+        }, "adb-shell").apply { isDaemon = true; start() }
+        worker.join(timeoutMs)
+        if (worker.isAlive) {
+            runCatching { stream?.close() }
+            if (dropOnTimeout) runCatching { disconnect() }
+            throw IOException("ADB command didn't answer within ${timeoutMs / 1000} s")
+        }
+        // The phone closing the stream after the command finished can surface as
+        // IOException("Stream closed") instead of end-of-input: that's a normal finish.
+        val endedNormally = failure is IOException && stream?.isClosed == true
+        runCatching { stream?.close() }
+        if (!endedNormally) failure?.let { throw it }
+        return synchronized(out) { out.toString() }
+    }
+
+    /** True if the connection answers a trivial command quickly. Drops it if not. */
+    fun isAlive(): Boolean = isConnected && runCatching { shell("echo ok", 6_000).contains("ok") }.getOrDefault(false)
 
     companion object {
+        const val SHELL_TIMEOUT_MS = 20_000L
         @Volatile private var instance: AdbManager? = null
         fun get(context: Context): AdbManager =
             instance ?: synchronized(this) { instance ?: AdbManager(context.applicationContext).also { instance = it } }

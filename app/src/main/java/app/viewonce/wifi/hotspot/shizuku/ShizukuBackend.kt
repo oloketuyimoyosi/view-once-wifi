@@ -32,19 +32,21 @@ import kotlinx.coroutines.withTimeout
 import org.json.JSONArray
 import org.json.JSONObject
 import rikka.shizuku.Shizuku
+import app.viewonce.wifi.engine.Engine
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
 enum class ShizukuStatus { NOT_INSTALLED_OR_STOPPED, NEEDS_PERMISSION, TOO_OLD, READY }
 
 /**
- * Backend A. Binder route (IWifiManager / ITetheringConnector inside a Shizuku UserService) with a
- * shell route (`cmd wifi`) as fallback for start/stop.
+ * Backend A, "full control". Privileged calls go through the built-in engine (started once over
+ * Wireless debugging, no extra app) or, if the user already has it, Shizuku. The id stays
+ * "shizuku" so saved settings and unfinished-session records from older versions keep working.
  */
 class ShizukuBackend(private val context: android.content.Context) : HotspotBackend {
     private val packageName: String = context.packageName
     override val id = ID
-    override val displayName = "Shizuku"
+    override val displayName = "your hotspot"
 
     private val bindMutex = Mutex()
     @Volatile private var service: IPrivilegedService? = null
@@ -83,7 +85,8 @@ class ShizukuBackend(private val context: android.content.Context) : HotspotBack
         }
     }
 
-    fun status(): ShizukuStatus = try {
+    /** READY when the built-in engine or Shizuku (with access) can carry our calls. */
+    fun status(): ShizukuStatus = if (Engine.isReady()) ShizukuStatus.READY else try {
         when {
             !Shizuku.pingBinder() -> ShizukuStatus.NOT_INSTALLED_OR_STOPPED
             Shizuku.isPreV11() -> ShizukuStatus.TOO_OLD
@@ -146,19 +149,28 @@ class ShizukuBackend(private val context: android.content.Context) : HotspotBack
     }
 
     @Volatile private var direct: DirectOps? = null
-    /** Set true to force the UserService helper route (kept as a fallback for devices where the direct route is refused). */
+    @Volatile private var directChannel: PrivChannel? = null
+    /** Set true to force the Shizuku UserService helper route (only applies when Shizuku is used). */
     @Volatile var useHelper = false
 
-    /** Privileged operations: direct route by default, helper only if forced. */
+    private fun shizukuGranted(): Boolean = runCatching {
+        Shizuku.pingBinder() && !Shizuku.isPreV11() && Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED
+    }.getOrDefault(false)
+
+    /** The built-in engine first; Shizuku only if the engine isn't running and Shizuku is allowed. */
+    private fun channel(): PrivChannel? = when {
+        Engine.isReady() -> EngineChannel
+        shizukuGranted() -> ShizukuChannel
+        else -> null
+    }
+
+    /** Privileged operations through whichever channel is up. */
     private suspend fun ops(): PrivOps {
-        if (useHelper) return HelperOps(svc())
-        when (status()) {
-            ShizukuStatus.NOT_INSTALLED_OR_STOPPED -> throw BackendException("Shizuku isn't running. Open Shizuku and tap Start.")
-            ShizukuStatus.NEEDS_PERMISSION -> throw BackendException("View-Once Wi-Fi doesn't have Shizuku access yet.")
-            ShizukuStatus.TOO_OLD -> throw BackendException("Shizuku is too old. Please update it.")
-            ShizukuStatus.READY -> Unit
-        }
-        return direct ?: DirectOps().also { direct = it; Log.i(TAG, "using ${it.route}") }
+        val ch = channel() ?: throw BackendException(NOT_RUNNING)
+        if (useHelper && ch === ShizukuChannel) return HelperOps(svc())
+        val d = direct
+        if (d != null && directChannel === ch) return d
+        return DirectOps(ch).also { direct = it; directChannel = ch; Log.i(TAG, "using ${it.route}") }
     }
 
     private suspend fun exec(cmd: String): Pair<String, Int> = withContext(Dispatchers.IO) {
@@ -232,8 +244,54 @@ class ShizukuBackend(private val context: android.content.Context) : HotspotBack
         }
         iface = detectInterface(before)
         bytesSourceLogged = false
+        bytesSource = null
         readings = 0
         DiagLog.log("Data", "hotspot started, interface=$iface")
+        verifyBroadcastName()
+    }
+
+    private fun sameName(a: String?, b: String?): Boolean =
+        a != null && b != null && a.trim().removeSurrounding("\"") == b.trim().removeSurrounding("\"")
+
+    /**
+     * Some Samsung phones (One UI) start the owner's own saved hotspot instead of the guest network.
+     * Check what the phone actually uses; re-apply and restart once; if it still isn't the guest
+     * network, stop rather than silently share the owner's network.
+     */
+    private suspend fun verifyBroadcastName() {
+        val want = lastApplied ?: return
+        val live = runCatching { readConfig()?.ssid }.getOrNull()
+        if (live == null || sameName(live, want.ssid)) {
+            DiagLog.log("Hotspot", "guest network name confirmed (${if (live == null) "unreadable" else "matches"})")
+            return
+        }
+        DiagLog.log("Hotspot", "phone switched to a different network name after starting; re-applying the guest network")
+        logApState()
+        runCatching { applyConfig(want) }.onFailure { DiagLog.log("Hotspot", "re-apply failed: ${it.message}") }
+        runCatching { ops().stopTethering() }
+        waitForApState(setOf(AP_DISABLED, AP_FAILED), 6_000)
+        val err = startAnyRoute()
+        waitForApState(setOf(AP_ENABLED, AP_FAILED), 10_000)
+        val again = runCatching { readConfig()?.ssid }.getOrNull()
+        if (err.isEmpty() && (again == null || sameName(again, want.ssid))) {
+            DiagLog.log("Hotspot", "guest network name fixed after restart")
+            return
+        }
+        DiagLog.log("Hotspot", "phone still uses its own network name (start error: ${err.ifEmpty { "none" }})")
+        runCatching { ops().stopTethering() }
+        throw BackendException(
+            "Your phone started your own hotspot instead of the guest network, so we stopped it. " +
+                "Please send a screenshot of Settings → Diagnostics to the developer.",
+        )
+    }
+
+    /** A few lines of the Wi-Fi service state for the diagnostics log (stays on the phone). */
+    private suspend fun logApState() {
+        runCatching {
+            val (out, _) = exec("dumpsys wifi | grep -iE 'softap|apconfig' | head -6")
+            out.lineSequence().filter { it.isNotBlank() && !it.startsWith("__exit=") }.take(6)
+                .forEach { DiagLog.log("Hotspot", "wifi state: ${it.trim().take(160)}") }
+        }
     }
 
     /** False once this phone's radio has refused a guest limit / block list. */
@@ -388,8 +446,10 @@ class ShizukuBackend(private val context: android.content.Context) : HotspotBack
             }
         }
 
+        val ch = channel()
+        val wrap: (IBinder) -> IBinder = { b -> (ch ?: throw BackendException(NOT_RUNNING)).wrap(b) }
         val unregisterNames = runCatching {
-            TetheredClientWatcher(context).register(
+            TetheredClientWatcher(context, wrap).register(
                 onNames = { n ->
                     names = n
                     lastMacs?.let { emit(it) }
@@ -407,7 +467,7 @@ class ShizukuBackend(private val context: android.content.Context) : HotspotBack
         }.onFailure { Log.w(TAG, "device names unavailable (tethering callback)", it) }.getOrNull()
 
         val unregister = runCatching {
-            SoftApClientWatcher(context).register { macs -> emit(macs) }
+            SoftApClientWatcher(context, wrap).register { macs -> emit(macs) }
         }.onFailure { Log.w(TAG, "SoftApCallback unavailable, falling back to ip neigh", it) }.getOrNull()
 
         val poller = if (unregister == null) launch(Dispatchers.IO) {
@@ -455,23 +515,69 @@ class ShizukuBackend(private val context: android.content.Context) : HotspotBack
      * by the network stack), so data still shows if the shell route is refused.
      */
     override suspend fun interfaceBytes(): Long? = withContext(Dispatchers.IO) {
-        val dev = currentIface() ?: run {
-            if (!bytesSourceLogged) { DiagLog.log("Data", "no hotspot interface found; data can't be measured"); bytesSourceLogged = true }
-            return@withContext null
+        val dev = currentIface()
+        // Once a source has worked this session, stick to it: switching sources mid-session would
+        // jump the total (each counts from a different starting point).
+        val chosen = bytesSource
+        var used: String? = null
+        var result: Long? = null
+        if (chosen == "mobile total" && dev != null) {
+            // The hotspot interface showed up later: move to an exact counter. Its value is far
+            // below the phone-wide total, so this tick counts 0 (never a spike), then it's exact.
+            for (name in SOURCE_ORDER.dropLast(1)) {
+                val v = runCatching { readSource(name, dev) }.getOrNull()
+                if (v != null) { result = v; used = name; bytesSource = name; break }
+            }
         }
-        val viaShell = runCatching {
-            val (out, code) = exec("cat /sys/class/net/$dev/statistics/rx_bytes /sys/class/net/$dev/statistics/tx_bytes")
-            if (code != 0) error("exit $code: ${out.take(160)}")
-            ShellParsers.sumCounters(out) ?: error("unparseable: ${out.take(160)}")
-        }.onFailure { if (!bytesSourceLogged) DiagLog.log("Data", "sysfs counters via Shizuku failed: ${it.message}") }.getOrNull()
-        val stats = trafficStatsBytes(dev)
-        val result = viaShell ?: stats
+        if (used != null) {
+            // switched above
+        } else if (chosen != null) {
+            result = runCatching { readSource(chosen, dev) }.getOrNull()
+            used = chosen
+        } else {
+            for (name in SOURCE_ORDER) {
+                val v = runCatching { readSource(name, dev) }.getOrNull()
+                if (v != null) { result = v; used = name; bytesSource = name; break }
+            }
+        }
         readings++
         if (!bytesSourceLogged || readings % 30 == 0) {
-            DiagLog.log("Data", "iface=$dev sysfs=$viaShell trafficStats=$stats -> using ${if (viaShell != null) "sysfs" else if (stats != null) "TrafficStats" else "none"}")
+            DiagLog.log("Data", "iface=$dev source=${used ?: "none"} bytes=$result")
             bytesSourceLogged = true
         }
         result
+    }
+
+    @Volatile private var bytesSource: String? = null
+
+    /**
+     * Byte counters in order of preference. The last resort, all mobile data, is for kernels that
+     * hide per-interface counters (seen on itel/Tecno): it includes this phone's own use, so it can
+     * only over-count, never let guests go past their limit.
+     */
+    private suspend fun readSource(name: String, dev: String?): Long? = when (name) {
+        "sysfs" -> dev?.let { sysfsBytes(it) }
+        "TrafficStats" -> dev?.let { trafficStatsBytes(it) }
+        "/proc/net/dev" -> dev?.let { procNetDevBytes(it) }
+        "mobile total" -> mobileBytes()
+        else -> null
+    }
+
+    private suspend fun sysfsBytes(dev: String): Long? = runCatching {
+        val (out, code) = exec("cat /sys/class/net/$dev/statistics/rx_bytes /sys/class/net/$dev/statistics/tx_bytes")
+        if (code != 0) error("exit $code: ${out.take(160)}")
+        ShellParsers.sumCounters(out) ?: error("unparseable: ${out.take(160)}")
+    }.onFailure { if (!bytesSourceLogged) DiagLog.log("Data", "sysfs counters failed: ${it.message}") }.getOrNull()
+
+    private suspend fun procNetDevBytes(dev: String): Long? = runCatching {
+        val (out, _) = exec("cat /proc/net/dev")
+        ShellParsers.parseProcNetDev(out, dev) ?: error("no line for $dev")
+    }.onFailure { if (!bytesSourceLogged) DiagLog.log("Data", "/proc/net/dev failed: ${it.message}") }.getOrNull()
+
+    private fun mobileBytes(): Long? {
+        val rx = android.net.TrafficStats.getMobileRxBytes()
+        val tx = android.net.TrafficStats.getMobileTxBytes()
+        return if (rx < 0 || tx < 0) null else rx + tx
     }
 
     @Volatile private var readings = 0
@@ -569,7 +675,9 @@ class ShizukuBackend(private val context: android.content.Context) : HotspotBack
         private const val AP_ENABLING = 12
         private const val AP_ENABLED = 13
         private const val AP_FAILED = 14
+        private val SOURCE_ORDER = listOf("sysfs", "TrafficStats", "/proc/net/dev", "mobile total")
         const val ID = "shizuku"
+        const val NOT_RUNNING = "Full control isn't on right now. Tap “Set up” on the home screen to switch it back on."
         private const val TAG = "ViewOnce/Shizuku"
         private const val BIND_TIMEOUT_MS = 25_000L
         private const val KEY_OFFLOAD_PREV = "offload_prev"

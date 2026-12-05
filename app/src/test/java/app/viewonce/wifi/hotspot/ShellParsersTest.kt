@@ -48,4 +48,18 @@ class ShellParsersTest {
     @Test fun shellQuoteEscapesSingleQuotes() {
         assertEquals("'it'\\''s'", ShellParsers.shellQuote("it's"))
     }
+    @Test fun parsesProcNetDev() {
+        val out = """
+            Inter-|   Receive                                                |  Transmit
+             face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed
+                lo:    5000      50    0    0    0     0          0         0     5000      50    0    0    0     0       0          0
+             wlan10: 999 1 0 0 0 0 0 0 999 1 0 0 0 0 0 0
+              wlan1:1200000    900    0    0    0     0          0         0   300000     700    0    0    0     0       0          0
+            __exit=0
+        """.trimIndent()
+        assertEquals(1_500_000L, ShellParsers.parseProcNetDev(out, "wlan1"))
+        assertEquals(1_998L, ShellParsers.parseProcNetDev(out, "wlan10"))
+        assertNull(ShellParsers.parseProcNetDev(out, "ap0"))
+        assertNull(ShellParsers.parseProcNetDev("wlan1: 12 3", "wlan1"))
+    }
 }

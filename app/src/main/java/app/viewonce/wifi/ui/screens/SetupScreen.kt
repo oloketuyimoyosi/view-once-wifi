@@ -81,7 +81,7 @@ import app.viewonce.wifi.ui.components.IconBadge
 import app.viewonce.wifi.ui.components.NumberedStep
 import app.viewonce.wifi.ui.theme.AppTheme
 
-/** One-tap Shizuku setup. Everything automatic except typing the pairing code once. */
+/** One-tap setup of full control (built-in helper). Everything automatic except typing the pairing code once. */
 @Composable
 fun SetupScreen(vm: MainViewModel) {
     val state by vm.setupState.collectAsStateWithLifecycle()
@@ -111,7 +111,7 @@ fun SetupScreen(vm: MainViewModel) {
     Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding().imePadding()) {
         Row(Modifier.fillMaxWidth().padding(8.dp), verticalAlignment = Alignment.CenterVertically) {
             IconButton(onClick = vm::closeSetup) { Icon(Icons.AutoMirrored.Rounded.ArrowBack, "Back") }
-            Text("Set up Shizuku", style = MaterialTheme.typography.titleLarge)
+            Text("Set up full control", style = MaterialTheme.typography.titleLarge)
         }
         Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(horizontal = 24.dp)) {
             AnimatedContent(state, transitionSpec = { fadeIn() togetherWith fadeOut() }, label = "setup") { s ->
@@ -120,7 +120,7 @@ fun SetupScreen(vm: MainViewModel) {
                     is SetupState.Working -> Working(s.step)
                     SetupState.NeedsDeveloperOptions -> Blocker(
                         Icons.Rounded.PhoneAndroid, "Turn on Developer options",
-                        "Open About phone and tap “MIUI version” (or “Build number”) 7 times until it says you're a developer. Then come back.",
+                        "Open About phone and tap “Build number” (Xiaomi: “OS version”, Samsung: Software information → Build number) 7 times until it says you're a developer. Then come back.",
                         "Open About phone",
                     ) { SystemIntents.openAboutPhone(context) }
                     SetupState.NeedsShizukuApp -> Blocker(
@@ -165,14 +165,14 @@ private fun Intro() {
         Text("One tap, and we do the rest", style = MaterialTheme.typography.headlineMedium, textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth())
         Spacer(Modifier.height(8.dp))
         Text(
-            "We connect to your phone's Wireless debugging, start Shizuku and give View-Once Wi-Fi access. The only thing you do is type a 6-digit code once.",
+            "We connect to your phone's Wireless debugging and start View-Once Wi-Fi's built-in helper. No other app to install. The only thing you do is type a 6-digit code once.",
             style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center,
             modifier = Modifier.fillMaxWidth(),
         )
         Spacer(Modifier.height(24.dp))
         CheckRow(Icons.Rounded.PhoneAndroid, "Developer options on", "We'll show you how if not")
         CheckRow(Icons.Rounded.Wifi, "Connected to Wi-Fi", "Needed once for Wireless debugging")
-        CheckRow(Icons.Rounded.Key, "Type the pairing code once", "After a restart, Shizuku comes back on its own")
+        CheckRow(Icons.Rounded.Key, "Type the pairing code once", "After a restart, full control comes back on its own")
     }
 }
 
@@ -271,6 +271,11 @@ private fun Pairing(s: SetupState.WaitingForPairingCode, onOpen: () -> Unit, onC
         Column(verticalArrangement = Arrangement.spacedBy(18.dp)) {
             NumberedStep(1, "Tap “Wireless debugging” and switch it on.") {
                 OutlinedButton(onClick = onOpen, shape = RoundedCornerShape(14.dp)) { Text("Open Wireless debugging") }
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    "Can't see it? Scroll to the “Debugging” section, under USB debugging (Pixel, Samsung). It only appears on Android 11 or newer and only works while you're on Wi-Fi.",
+                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
             }
             NumberedStep(2, "Tap “Pair device with pairing code”. A box with a 6-digit code appears. Keep it open.")
             NumberedStep(3, "Pull down your notifications and type the code into “Enter the Wireless debugging code” from View-Once Wi-Fi.") {
@@ -334,7 +339,7 @@ private fun Finished(message: String) {
         Text(message, style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center)
         Spacer(Modifier.height(12.dp))
         Text(
-            "Shizuku now works on mobile data until your phone restarts. After a restart it comes back by itself the next time you're on any Wi-Fi.",
+            "Full control now works on mobile data, even with Wi-Fi off, until your phone restarts. After a restart it comes back by itself the next time you're on any Wi-Fi.",
             style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center,
         )
         Spacer(Modifier.height(20.dp))
@@ -342,21 +347,21 @@ private fun Finished(message: String) {
     }
 }
 
-/** Stop the phone's battery manager (MIUI, HyperOS, HiOS…) from closing Shizuku in the background. */
+/** Stop the phone's battery manager (MIUI, HyperOS, HiOS…) from closing the app mid-session. */
 @Composable
 fun KeepAliveTip() {
     val context = LocalContext.current
     Surface(shape = RoundedCornerShape(20.dp), color = MaterialTheme.colorScheme.surfaceContainerHigh, modifier = Modifier.fillMaxWidth()) {
         Column(Modifier.padding(16.dp)) {
-            Text("Keep Shizuku running", style = MaterialTheme.typography.titleSmall)
+            Text("Keep View-Once Wi-Fi running", style = MaterialTheme.typography.titleSmall)
             Spacer(Modifier.height(4.dp))
             Text(
-                "In Shizuku's App info: turn Autostart on and set Battery saver to “No restrictions”. Then it only stops when the phone restarts.",
+                "In App info: turn Autostart on (Xiaomi, Tecno, itel, Infinix) and set Battery to “No restrictions”, so sessions end on time even with the screen off.",
                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             Spacer(Modifier.height(10.dp))
-            OutlinedButton(onClick = { SystemIntents.openShizukuAppInfo(context) }, shape = RoundedCornerShape(14.dp)) {
-                Text("Open Shizuku's App info")
+            OutlinedButton(onClick = { SystemIntents.openAppInfo(context) }, shape = RoundedCornerShape(14.dp)) {
+                Text("Open App info")
             }
         }
     }
@@ -374,14 +379,14 @@ private fun NoWifiOptions(onWifi: () -> Unit) {
         Text("Join any Wi-Fi for a few seconds", style = MaterialTheme.typography.headlineSmall, textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth())
         Spacer(Modifier.height(8.dp))
         Text(
-            "Android only starts Shizuku over Wi-Fi. It's needed for about 10 seconds, only after a restart. After that, everything works on mobile data.",
+            "Android only allows starting the helper over Wi-Fi. It's needed for about 10 seconds, only after a restart. After that, everything works on mobile data.",
             style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center,
         )
         Spacer(Modifier.height(18.dp))
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
             WayRow(Icons.Rounded.PhoneAndroid, "A friend's hotspot", "Ask anyone nearby to turn on their hotspot for 10 seconds. It doesn't need internet.")
             WayRow(Icons.Rounded.Wifi, "Any Wi-Fi at all", "Home, school, office, even an old router with no internet or SIM.")
-            WayRow(Icons.Rounded.Usb, "A computer + USB cable", "Run tools/start-shizuku-from-pc on any PC. No Wi-Fi needed.")
+            WayRow(Icons.Rounded.Usb, "A computer + USB cable", "Turn on USB debugging, then run on the PC: adb shell sh /sdcard/Android/data/app.viewonce.wifi/files/start.sh")
             WayRow(Icons.Rounded.Cable, "Another Android phone", "With a USB OTG cable and a free ADB app (e.g. Bugjaeger), it acts like the PC.")
         }
         Spacer(Modifier.height(16.dp))
@@ -422,16 +427,16 @@ private fun Problem(message: String) {
     }
 }
 
-/** Small banner for the Ready screen when Shizuku has stopped (e.g. after a reboot). */
+/** Small banner for the Ready screen when full control is off (e.g. after a reboot). */
 @Composable
 fun ShizukuStoppedBanner(onStart: () -> Unit) {
     Surface(shape = RoundedCornerShape(20.dp), color = AppTheme.extra.warning.copy(alpha = 0.14f), modifier = Modifier.fillMaxWidth()) {
         Row(Modifier.padding(start = 16.dp, end = 8.dp, top = 10.dp, bottom = 10.dp), verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
-                Text("Shizuku isn't running", style = MaterialTheme.typography.titleSmall)
-                Text("Needed for full control. One tap starts it.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text("Full control is off", style = MaterialTheme.typography.titleSmall)
+                Text("Needed to share. One tap switches it back on.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
-            Button(onClick = onStart, shape = RoundedCornerShape(14.dp)) { Text("Start Shizuku") }
+            Button(onClick = onStart, shape = RoundedCornerShape(14.dp)) { Text("Set up") }
         }
     }
 }

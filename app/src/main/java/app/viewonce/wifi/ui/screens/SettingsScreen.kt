@@ -52,6 +52,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
@@ -63,6 +64,7 @@ import app.viewonce.wifi.hotspot.FakeBackend
 import app.viewonce.wifi.hotspot.ManualBackend
 import app.viewonce.wifi.hotspot.Security
 import app.viewonce.wifi.hotspot.shizuku.ShizukuBackend
+import app.viewonce.wifi.engine.EngineStarter
 import app.viewonce.wifi.hotspot.shizuku.ShizukuStatus
 import app.viewonce.wifi.ui.MainViewModel
 import app.viewonce.wifi.ui.components.SectionLabel
@@ -76,24 +78,28 @@ fun SettingsScreen(vm: MainViewModel) {
     val diagnostics by vm.diagnostics.collectAsStateWithLifecycle()
     var editingHotspot by remember { mutableStateOf(false) }
     var showUsbHelp by remember { mutableStateOf(false) }
+    val context = LocalContext.current
 
     if (editingHotspot) {
         EditHotspotDialog(vm) { editingHotspot = false }
     }
     if (showUsbHelp) {
+        val pcCommand = remember {
+            EngineStarter.writePcScript(context) ?: "adb shell sh /sdcard/Android/data/${context.packageName}/files/start.sh"
+        }
         AlertDialog(
             onDismissRequest = { showUsbHelp = false },
             confirmButton = { TextButton(onClick = { showUsbHelp = false }) { Text("Got it") } },
             icon = { Icon(Icons.Rounded.Usb, null) },
-            title = { Text("Start Shizuku from a PC") },
+            title = { Text("Start full control from a PC") },
             text = {
                 Column {
-                    Text("No Wi-Fi nearby? Turn on USB debugging, plug the phone into any computer with ADB, and double-click tools/start-shizuku-from-pc.bat (Windows) or run the .sh file (Mac/Linux). Or run this yourself:")
+                    Text("No Wi-Fi nearby? Turn on USB debugging, plug the phone into any computer with ADB, and run:")
                     Spacer(Modifier.height(12.dp))
                     Surface(shape = RoundedCornerShape(10.dp), color = MaterialTheme.colorScheme.surfaceContainerHigh) {
                         SelectionContainer {
                             Text(
-                                "adb shell \"\$(pm path moe.shizuku.privileged.api | sed 's/package://;s/base.apk//')lib/arm64/libshizuku.so\"",
+                                pcCommand,
                                 fontFamily = FontFamily.Monospace,
                                 style = MaterialTheme.typography.bodySmall,
                                 modifier = Modifier.padding(10.dp),
@@ -101,7 +107,7 @@ fun SettingsScreen(vm: MainViewModel) {
                         }
                     }
                     Spacer(Modifier.height(12.dp))
-                    Text("Only needed after the phone restarts. A friend's hotspot for 10 seconds works too, and so does another Android phone with a USB OTG cable.")
+                    Text("Only needed after the phone restarts. A friend's hotspot for 10 seconds works too. (Using Shizuku instead? Start it the usual way.)")
                 }
             },
         )
@@ -110,7 +116,7 @@ fun SettingsScreen(vm: MainViewModel) {
         AlertDialog(
             onDismissRequest = vm::clearDiagnostics,
             confirmButton = { TextButton(onClick = vm::clearDiagnostics) { Text("Close") } },
-            title = { Text("Shizuku diagnostics") },
+            title = { Text("Full control diagnostics") },
             text = {
                 SelectionContainer {
                     Text(text, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall,
@@ -147,11 +153,11 @@ fun SettingsScreen(vm: MainViewModel) {
 
             SectionLabel("Control method")
             Group {
-                BackendOption("Automatic", "Shizuku when available, otherwise manual", settings.backendPreference == BackendRegistry.AUTO) { vm.setBackend(BackendRegistry.AUTO) }
+                BackendOption("Automatic", "Full control (recommended). Never changes your hotspot by hand", settings.backendPreference == BackendRegistry.AUTO) { vm.setBackend(BackendRegistry.AUTO) }
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                BackendOption("Shizuku", "Full control without root", settings.backendPreference == ShizukuBackend.ID, trailing = { ShizukuStatusPill(status) }) { vm.setBackend(ShizukuBackend.ID) }
+                BackendOption("Full control", "Built-in helper, or Shizuku if you use it", settings.backendPreference == ShizukuBackend.ID, trailing = { ShizukuStatusPill(status) }) { vm.setBackend(ShizukuBackend.ID) }
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                BackendOption("Manual", "You paste the details into hotspot settings", settings.backendPreference == ManualBackend.ID) { vm.setBackend(ManualBackend.ID) }
+                BackendOption("Manual", "Last resort: you edit hotspot settings yourself", settings.backendPreference == ManualBackend.ID) { vm.setBackend(ManualBackend.ID) }
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 BackendOption("Demo", "Simulated guests, real hotspot untouched", settings.backendPreference == FakeBackend.ID) { vm.setBackend(FakeBackend.ID) }
             }
@@ -163,7 +169,7 @@ fun SettingsScreen(vm: MainViewModel) {
                 }
             }
             Row(Modifier.fillMaxWidth().padding(top = 4.dp), horizontalArrangement = Arrangement.End) {
-                TextButton(onClick = { showUsbHelp = true }) { Text("Start Shizuku over USB") }
+                TextButton(onClick = { showUsbHelp = true }) { Text("Start from a PC") }
                 if (status == ShizukuStatus.READY) TextButton(onClick = vm::loadDiagnostics) {
                     Icon(Icons.Rounded.BugReport, null, Modifier.size(18.dp)); Spacer(Modifier.width(6.dp)); Text("Diagnostics")
                 }
@@ -171,14 +177,14 @@ fun SettingsScreen(vm: MainViewModel) {
 
             Group {
                 ToggleRow(
-                    "Restart Shizuku automatically",
-                    "After your phone restarts, bring Shizuku back once you're on Wi-Fi",
+                    "Switch full control back on automatically",
+                    "After your phone restarts, turn it back on once you're on Wi-Fi",
                     settings.autoStartShizuku,
                 ) { vm.setAutoStartShizuku(it) }
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 ListItem(
-                    headlineContent = { Text("Set up or restart Shizuku") },
-                    supportingContent = { Text("Pairs with Wireless debugging and starts Shizuku for you") },
+                    headlineContent = { Text("Set up or restart full control") },
+                    supportingContent = { Text("Pairs with Wireless debugging and starts the built-in helper") },
                     leadingContent = { Icon(Icons.Rounded.AutoFixHigh, null, tint = MaterialTheme.colorScheme.primary) },
                     colors = ListItemDefaults.colors(containerColor = Color.Transparent),
                     modifier = Modifier.clickableRow { vm.openSetup() },

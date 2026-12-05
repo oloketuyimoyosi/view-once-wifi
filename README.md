@@ -74,7 +74,7 @@ start failure that rolls back.
 
 | Backend | Setup | Capabilities |
 |---|---|---|
-| **Shizuku** (A, primary) | Install Shizuku, start it via Wireless debugging (or USB), allow access | Set/read config, max clients, block client, list clients, start/stop tethering, interface bytes |
+| **Full control** (A, primary) | One-tap setup starts the built-in engine over Wireless debugging (or USB). Shizuku also works if installed | Set/read config, max clients, block client, list clients, start/stop tethering, interface bytes |
 | **Manual** (E, always available) | None | Random credentials + QR, guided copy/paste into hotspot settings, timer, switch-back guide |
 | **Demo** | None | Simulated guests and traffic. Never touches the real hotspot, which is useful for pitching |
 
@@ -90,7 +90,18 @@ start failure that rolls back.
   and after start, then by known names (`ap0`, `swlan0`, `softap0`, `wlan1`, …), then by a private x.x.x.1 address.
 - Settings → Diagnostics dumps UID, config read, interface and `cmd wifi help` for the device matrix.
 
-**One-tap Shizuku setup** (`setup/`): the app pairs with the phone's *own* Wireless debugging using
+**Built-in engine (v1.3, no Shizuku needed)** (`engine/`): the same design as Shizuku's server, bundled
+in this APK. Setup runs `CLASSPATH=<apk> setsid app_process … app.viewonce.wifi.engine.EngineMain` over
+the app's own ADB connection, so a small process (`viewonce_engine`) runs as the shell user. It hands its
+binder to the app's `EngineProvider` (exported, guarded by `INTERACT_ACROSS_USERS_FULL`, caller must be
+shell/root) and re-sends it whenever the app process restarts. The app wraps system-service binders
+(`EngineBinderWrapper`, like `ShizukuBinderWrapper`), so every privileged call above works unchanged.
+The engine only accepts calls from the app's UID, and quits when the app is uninstalled. It is detached
+(`setsid`, `nohup`, SIGHUP ignored), so it keeps running when Wi-Fi or Wireless debugging goes off,
+until the phone restarts. If Shizuku is already running with access, setup starts the engine through it.
+PC start: `adb shell sh /sdcard/Android/data/app.viewonce.wifi/files/start.sh` (Settings → Start from a PC).
+
+**One-tap setup, older Shizuku route** (`setup/`, used only if the engine can't start and Shizuku is installed): the app pairs with the phone's *own* Wireless debugging using
 an embedded ADB client (libadb-android + Conscrypt; the pairing code is typed once into a notification
 reply or in-app), connects over localhost, starts Shizuku (`libshizuku.so`) and grants itself
 `WRITE_SECURE_SETTINGS`. After a reboot a JobScheduler job waits for Wi-Fi, switches Wireless
@@ -139,8 +150,8 @@ is a random per-install UUID; nothing else (no names, networks or passwords) is 
 count, and persistent `adb tcpip` / loopback-only adbd are refused by SELinux without root, verified on
 a Redmi 10C). Once started, Shizuku keeps working on mobile data until a reboot. The app alerts when
 Shizuku stops and restarts it automatically (JobScheduler, unmetered network) the next time the phone
-joins *any* Wi-Fi. Without Wi-Fi: `tools/start-shizuku-from-pc.bat` (Windows) or `.sh` (macOS/Linux)
-starts it over USB in one click; a second Android phone with a USB-OTG cable and an ADB app works too.
+joins *any* Wi-Fi. Without Wi-Fi: `adb shell sh /sdcard/Android/data/app.viewonce.wifi/files/start.sh`
+starts the built-in engine over USB (the `tools/` scripts still start Shizuku for Shizuku users); a second Android phone with a USB-OTG cable and an ADB app works too.
 
 **Manual Shizuku setup** (still available): install Shizuku → join any Wi-Fi → Developer options → Wireless
 debugging → pair in Shizuku → Start → allow access. It must be restarted after every reboot. USB alternative:
@@ -152,7 +163,7 @@ adb shell sh /storage/emulated/0/Android/data/moe.shizuku.privileged.api/start.s
 - **Root / Sui**: the Shizuku code path works unchanged under Sui (root UID). However,
   `ITetheringConnector` checks the caller package against the UID, so root may need `callerPkg="root"`
   handling. Exact per-guest bytes via `iptables` counters and `tc` throttling are not implemented.
-- **Built-in wireless ADB** (libadb-android) and **Accessibility automation**: not implemented.
+- **Accessibility automation**: not implemented.
   Accessibility would need a Play policy review.
 
 ### Investigated, not suitable as primary
@@ -162,9 +173,16 @@ adb shell sh /storage/emulated/0/Android/data/moe.shizuku.privileged.api/start.s
 
 ## Known limitations
 - All hidden-API behaviour is a **hypothesis until verified per device**. See `docs/DEVICE_MATRIX.md`.
-- Shizuku without root needs restarting after every reboot, and Wireless debugging needs a Wi-Fi connection.
+- Full control (built-in engine or Shizuku) without root needs restarting after every reboot, and Wireless
+  debugging needs a Wi-Fi connection (Android 11+; on Pixel/Samsung it is under Developer options → Debugging).
+- The app no longer falls back to manual mode on its own: if full control is off it asks you to switch it
+  back on instead of changing your hotspot by hand.
+- Samsung: after starting, the app checks the broadcast name. If the phone started the owner's own network
+  instead of the guest one, it retries once, then stops and explains, rather than sharing your real Wi-Fi.
+- Per-guest data needs root (iptables counters), so the app shows the session total. When a phone hides
+  hotspot counters, the app tries sysfs → TrafficStats → /proc/net/dev → mobile-data total, in that order.
 - After a reboot mid-session, the temporary config stays in system settings until the app restores it.
-  The boot notification asks you to open the app (and start Shizuku) **before** turning the hotspot on.
+  The boot notification asks you to open the app (and switch full control on) **before** turning the hotspot on.
 - Disconnects are detected through the neighbour table, so "everyone left" can lag by up to ~30 s on some phones.
 - Caps are approximate (1 s polling; the session ends at 90% of the pool to absorb overshoot).
 - Device names come from the guest's DHCP hostname or, failing that, an mDNS (Bonjour) reverse lookup.

@@ -22,6 +22,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import rikka.shizuku.Shizuku
+import app.viewonce.wifi.engine.Engine
 
 /** Manual DI: one graph for the whole process. */
 class AppGraph(app: Application) {
@@ -69,10 +70,19 @@ class ViewOnceApp : Application() {
                 graph.controller.recover(restartHotspot = SystemClock.elapsedRealtime() >= 5 * 60_000L)
                 onShizukuBack()
             }
-            Shizuku.addBinderDeadListener { onShizukuStopped() }
+            Shizuku.addBinderDeadListener { if (!Engine.isReady()) onShizukuStopped() }
         }
-        // Started without Shizuku (e.g. after a reboot)? Arrange the Wi-Fi auto-restart.
-        if (!runCatching { Shizuku.pingBinder() }.getOrDefault(false)) onShizukuStopped(alert = false)
+        // The built-in engine hands us its binder within ~2 s of our process starting.
+        Engine.addReadyListener {
+            graph.controller.recover(restartHotspot = SystemClock.elapsedRealtime() >= 5 * 60_000L)
+            onShizukuBack()
+        }
+        Engine.addDeadListener { if (!graph.shizukuSetup.fullControlReady()) onShizukuStopped() }
+        // Started with neither (e.g. after a reboot)? Arrange the Wi-Fi auto-restart.
+        graph.appScope.launch {
+            kotlinx.coroutines.delay(6_000)
+            if (!graph.shizukuSetup.fullControlReady()) onShizukuStopped(alert = false)
+        }
     }
 
     private fun wantsShizuku(): Boolean {

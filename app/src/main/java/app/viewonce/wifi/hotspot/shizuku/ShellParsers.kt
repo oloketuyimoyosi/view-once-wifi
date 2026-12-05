@@ -79,6 +79,16 @@ object ShellParsers {
         return if (nums.size >= 2) nums[0] + nums[1] else null
     }
 
+    /** rx+tx bytes for [iface] from /proc/net/dev ("  wlan1: rxBytes rxPackets ... txBytes ..."). */
+    fun parseProcNetDev(output: String, iface: String): Long? {
+        val line = output.lineSequence().map { it.trim() }.firstOrNull { it.startsWith("$iface:") } ?: return null
+        val f = line.substringAfter(':').trim().split(Regex("\\s+"))
+        if (f.size < 9) return null
+        val rx = f[0].toLongOrNull() ?: return null
+        val tx = f[8].toLongOrNull() ?: return null
+        return rx + tx
+    }
+
     /** Quotes a string for safe use inside `sh -c`. */
     fun shellQuote(s: String): String = "'" + s.replace("'", "'\\''") + "'"
 }

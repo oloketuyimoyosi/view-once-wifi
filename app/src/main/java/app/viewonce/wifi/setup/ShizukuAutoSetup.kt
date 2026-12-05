@@ -34,6 +34,9 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import rikka.shizuku.Shizuku
+import app.viewonce.wifi.DiagLog
+import app.viewonce.wifi.engine.Engine
+import app.viewonce.wifi.engine.EngineStarter
 
 sealed interface SetupState {
     data object Idle : SetupState
@@ -50,9 +53,10 @@ sealed interface SetupState {
 }
 
 /**
- * One-tap Shizuku setup. Pairs this app with the phone's own Wireless debugging (once), connects,
- * grants itself WRITE_SECURE_SETTINGS so later it can switch Wireless debugging on by itself, and
- * runs Shizuku's start command. After that, restarting Shizuku (e.g. after a reboot) needs no code.
+ * One-tap setup of full control. Pairs this app with the phone's own Wireless debugging (once),
+ * connects, grants itself WRITE_SECURE_SETTINGS so later it can switch Wireless debugging on by
+ * itself, and starts the built-in engine (no Shizuku needed). After that, restarting it (e.g. after
+ * a reboot) needs no code. If the engine can't start and Shizuku is installed, Shizuku is used.
  */
 class ShizukuAutoSetup(private val context: Context, private val scope: CoroutineScope) {
     private val _state = MutableStateFlow<SetupState>(SetupState.Idle)
@@ -95,45 +99,74 @@ class ShizukuAutoSetup(private val context: Context, private val scope: Coroutin
         else _state.value = SetupState.WaitingForPairingCode(pairingPort > 0, "The pairing code has 6 digits.")
     }
 
-    /** Silent restart used after reboot (no UI): only works once paired and Wi-Fi is up. */
+    /** Silent restart used after reboot / Wi-Fi back (no UI): only works once paired and on Wi-Fi. */
     suspend fun quietRestart(): Boolean = runCatching {
-        if (shizukuReady()) return true
+        if (fullControlReady()) return true
         if (!isPaired) return false
-        if (!devOptionsOn() || !shizukuInstalled() || !wifiConnected()) return false
+        if (!devOptionsOn() || !wifiConnected()) return false
         enableWirelessDebuggingIfAllowed()
         val m = AdbManager.get(context)
         if (!tryConnect(m, 20_000)) return false
-        startShizukuOver(m)
-        waitForShizuku()
+        startEngineOver(m)
+        if (Engine.awaitReady(ENGINE_WAIT_MS)) return true
+        // Fall back to Shizuku only for people who use it and had already allowed us.
+        if (shizukuInstalled()) {
+            startShizukuOver(m)
+            waitForShizuku() && Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED
+        } else false
     }.onFailure { Log.w(TAG, "quiet restart failed", it) }.getOrDefault(false)
+
+    /** The built-in engine is up, or Shizuku is running and has let us in. */
+    fun fullControlReady(): Boolean = Engine.isReady() ||
+        (shizukuReady() && runCatching { Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED }.getOrDefault(false))
 
     private suspend fun run() {
         _state.value = SetupState.Working("Checking your phone")
-        if (shizukuReady() && Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED) {
+        if (fullControlReady()) {
             grantSelfSecureSettingsViaShizuku()
-            _state.value = SetupState.Done("Shizuku is already running and ready.")
+            if (!Engine.isReady()) moveFromShizukuToEngine()
+            _state.value = SetupState.Done("Full control is already on. You're ready to share.")
             return
         }
-        if (!shizukuInstalled()) { _state.value = SetupState.NeedsShizukuApp; return }
-        if (!shizukuReady()) {
-            if (!devOptionsOn()) { _state.value = SetupState.NeedsDeveloperOptions; return }
-            if (!wifiConnected()) { _state.value = SetupState.NeedsWifi; return }
+        if (!devOptionsOn()) { _state.value = SetupState.NeedsDeveloperOptions; return }
+        if (!wifiConnected()) { _state.value = SetupState.NeedsWifi; return }
 
-            enableWirelessDebuggingIfAllowed()
-            val m = AdbManager.get(context)
+        enableWirelessDebuggingIfAllowed()
+        val m = AdbManager.get(context)
+        _state.value = SetupState.Working("Connecting to Wireless debugging")
+        if (!tryConnect(m, 8_000)) {
+            pairOnce(m)
             _state.value = SetupState.Working("Connecting to Wireless debugging")
-            if (!tryConnect(m, 8_000)) {
-                pairOnce(m)
-                _state.value = SetupState.Working("Connecting to Wireless debugging")
-                if (!tryConnect(m, 20_000)) {
-                    error("Paired! But Wireless debugging didn't accept the connection. Make sure it's still on, then tap Try again.")
-                }
+            if (!tryConnect(m, 20_000)) {
+                error("Paired! But Wireless debugging didn't accept the connection. Make sure it's still on, then tap Try again.")
             }
+        }
+        _state.value = SetupState.Working("Starting the View-Once helper")
+        val restricted = prepareOverAdb(m)
+        if (!m.isConnected && !tryConnect(m, 15_000)) {
+            error("Wireless debugging stopped answering. Switch it off and on again, then tap Try again.")
+        }
+        startEngineOver(m)
+        _state.value = SetupState.Working("Waiting for the helper")
+        if (Engine.awaitReady(ENGINE_WAIT_MS)) {
+            DiagLog.log("Setup", "built-in engine started (uid ${Engine.remoteUid})")
+            _state.value = SetupState.Done(
+                if (restricted && isXiaomi()) XIAOMI_RESTRICTED_DONE
+                else "All set! View-Once Wi-Fi now has full control of your hotspot. No other app needed.",
+            )
+            return
+        }
+        DiagLog.log("Setup", "built-in engine didn't report back")
+        if (!shizukuInstalled()) {
+            error("The helper didn't start. Make sure Wireless debugging is still on, then tap Try again.")
+        }
+        // Last resort for people who have Shizuku: the old route.
+        if (!shizukuReady()) {
             _state.value = SetupState.Working("Starting Shizuku")
             allowShizukuPopups(m)
             startShizukuOver(m)
             _state.value = SetupState.Working("Waiting for Shizuku")
-            if (!waitForShizuku()) error("Shizuku didn't start. Open the Shizuku app once, then tap Try again.")
+            if (!waitForShizuku()) error("The helper didn't start. Make sure Wireless debugging is still on, then tap Try again.")
         }
         if (Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED) {
             // Shizuku was already running: if we're paired, still lift the pop-up block over ADB.
@@ -161,7 +194,47 @@ class ShizukuAutoSetup(private val context: Context, private val scope: Coroutin
             }
         }
         grantSelfSecureSettingsViaShizuku()
-        _state.value = SetupState.Done("All set! Shizuku is running and View-Once Wi-Fi has full control.")
+        _state.value = SetupState.Done("All set! View-Once Wi-Fi has full control (through Shizuku).")
+    }
+
+    /**
+     * Shizuku is running with access, but our own engine isn't: start the engine through Shizuku
+     * (it runs as shell too), so we stop depending on Shizuku, which dies when Wi-Fi goes off on
+     * some phones. Best effort: if it fails, Shizuku keeps working as before.
+     */
+    private suspend fun moveFromShizukuToEngine() {
+        if (!shizukuReady()) return
+        _state.value = SetupState.Working("Starting the View-Once helper")
+        val out = app.viewonce.wifi.hotspot.shizuku.ShizukuChannel.exec(EngineStarter.command(context))
+        val ok = Engine.awaitReady(10_000)
+        DiagLog.log("Setup", if (ok) "engine started through Shizuku" else "engine via Shizuku didn't report back: ${out.take(120)}")
+        if (ok) EngineStarter.writePcScript(context)
+    }
+
+    /**
+     * Grants what later restarts and data metering need. Returns true if the phone refused to let
+     * the shell grant permissions: on Xiaomi that means "USB debugging (Security settings)" is off.
+     */
+    private fun prepareOverAdb(m: AdbManager): Boolean {
+        val pkg = context.packageName
+        val grant = runCatching { m.shell("pm grant $pkg ${Manifest.permission.WRITE_SECURE_SETTINGS} 2>&1") }.getOrDefault("")
+        val refused = grant.contains("Exception") || grant.contains("not allowed", ignoreCase = true)
+        if (refused) DiagLog.log("Setup", "shell can't grant permissions (adb restricted): ${grant.lineSequence().firstOrNull()?.take(120)}")
+        listOf(
+            "appops set $pkg WRITE_SETTINGS allow",
+            "cmd deviceidle whitelist +$pkg",
+        ).forEach { cmd -> runCatching { m.shell(cmd) } }
+        return refused && !canWriteSecureSettings()
+    }
+
+    /** Starts the built-in engine over the ADB connection (detached, survives this connection). */
+    private fun startEngineOver(m: AdbManager) {
+        // The command backgrounds the engine and returns at once; a missing answer isn't fatal
+        // (we wait for the engine's binder next), so don't drop the connection over it.
+        val out = runCatching { m.shell(EngineStarter.command(context), timeoutMs = 10_000, dropOnTimeout = false) }
+            .onFailure { Log.w(TAG, "engine start command failed", it) }.getOrDefault("")
+        if (out.isNotBlank()) DiagLog.log("Setup", "engine start: ${out.take(160)}")
+        EngineStarter.writePcScript(context)
     }
 
     private suspend fun pairOnce(m: AdbManager) {
@@ -201,6 +274,11 @@ class ShizukuAutoSetup(private val context: Context, private val scope: Coroutin
     val canAutoRestart: Boolean get() = isPaired && canWriteSecureSettings()
 
     private fun tryConnect(m: AdbManager, timeoutMs: Long): Boolean = try {
+        // A connection can look open but be dead (it then swallows commands forever): check it.
+        if (m.isConnected && !m.isAlive()) {
+            DiagLog.log("Setup", "ADB connection was stale; reconnecting")
+            runCatching { m.disconnect() }
+        }
         (m.isConnected || m.connectTls(context, timeoutMs)).also { ok ->
             if (ok && !isPaired) prefs.edit().putBoolean("paired", true).apply()
         }
@@ -308,6 +386,9 @@ class ShizukuAutoSetup(private val context: Context, private val scope: Coroutin
 
     companion object {
         private const val TAG = "ViewOnce/Setup"
+        private const val ENGINE_WAIT_MS = 20_000L
+        const val XIAOMI_RESTRICTED_DONE = "All set! One more thing for Xiaomi/Redmi: in Developer options, turn on " +
+            "“USB debugging (Security settings)” and run setup once more. Then full control can come back by itself after a restart."
         const val SHIZUKU_PKG = SystemIntents.SHIZUKU_PACKAGE
         const val REQ_PERMISSION = 4022
     }

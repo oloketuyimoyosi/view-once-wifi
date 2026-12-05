@@ -90,15 +90,15 @@ object Notifications {
         return b.build()
     }
 
-    /** Shizuku stopped. [autoRestart]: we'll restart it ourselves as soon as any Wi-Fi is around. */
+    /** Full control (built-in helper or Shizuku) stopped. [autoRestart]: we'll restart it ourselves as soon as any Wi-Fi is around. */
     @android.annotation.SuppressLint("MissingPermission")
     fun shizukuStopped(context: Context, autoRestart: Boolean) {
         val text = if (autoRestart) {
             "No action needed: it restarts by itself the next time your phone joins any Wi-Fi " +
-                "(even a friend's hotspot for a few seconds). Until then you can still share in manual mode."
+                "(even a friend's hotspot for a few seconds). Until then, sharing waits so your hotspot isn't touched."
         } else {
             "Join any Wi-Fi for a moment (a friend's hotspot works) and tap here to restart it, " +
-                "or start it from a PC over USB. Until then you can still share in manual mode."
+                "or start it from a PC over USB. Until then, sharing waits so your hotspot isn't touched."
         }
         val open = PendingIntent.getActivity(
             context, 40,
@@ -110,7 +110,7 @@ object Notifications {
         val n = NotificationCompat.Builder(context, CHANNEL_ALERTS)
             .setSmallIcon(R.drawable.ic_notification)
             .setColor(0xFFD88A00.toInt())
-            .setContentTitle("Shizuku stopped")
+            .setContentTitle("Full control switched off")
             .setContentText(text)
             .setStyle(NotificationCompat.BigTextStyle().bigText(text))
             .setPriority(NotificationCompat.PRIORITY_DEFAULT)

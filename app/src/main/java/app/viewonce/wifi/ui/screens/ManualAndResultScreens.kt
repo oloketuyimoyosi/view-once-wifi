@@ -281,7 +281,7 @@ fun RestoreFailedScreen(vm: MainViewModel) {
             }
             Spacer(Modifier.height(12.dp))
             Text(
-                "Usually this means Shizuku stopped (for example after a restart). Start Shizuku and tap “Restore now”, or put the details back by hand:",
+                "Usually this means full control switched off (for example after a restart). Switch it back on and tap “Restore now”, or put the details back by hand:",
                 style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             Spacer(Modifier.height(20.dp))
@@ -302,8 +302,8 @@ fun RestoreFailedScreen(vm: MainViewModel) {
         Column(Modifier.navigationBarsPadding().padding(horizontal = 20.dp, vertical = 14.dp)) {
             HeroButton("RESTORE NOW", Icons.Rounded.Refresh, onClick = { vm.retryRestore() })
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                TextButton(onClick = { SystemIntents.openShizuku(context) }) {
-                    Icon(Icons.Rounded.SettingsBackupRestore, null, Modifier.size(18.dp)); Spacer(Modifier.width(6.dp)); Text("Open Shizuku")
+                TextButton(onClick = { vm.openSetup(); vm.runSetup() }) {
+                    Icon(Icons.Rounded.SettingsBackupRestore, null, Modifier.size(18.dp)); Spacer(Modifier.width(6.dp)); Text("Switch on full control")
                 }
                 TextButton(onClick = { vm.confirmManualRestore() }) { Text("I fixed it by hand") }
             }

@@ -7,7 +7,6 @@ import android.os.IBinder
 import android.os.Looper
 import android.util.Log
 import org.lsposed.hiddenapibypass.HiddenApiBypass
-import rikka.shizuku.ShizukuBinderWrapper
 import rikka.shizuku.SystemServiceHelper
 import java.lang.reflect.Proxy
 import java.util.concurrent.ConcurrentHashMap
@@ -21,7 +20,11 @@ import java.util.concurrent.Executor
  *
  * WifiManager.SoftApCallback is a system-API *interface*, so a java.lang.reflect.Proxy can implement it.
  */
-internal class SoftApClientWatcher(private val context: Context) {
+internal class SoftApClientWatcher(
+    private val context: Context,
+    /** Wraps a system binder so calls carry the engine/Shizuku identity. */
+    private val wrap: (IBinder) -> IBinder,
+) {
 
     /** Registers; [onClients] receives lowercase MACs. Returns an unregister function. */
     fun register(onClients: (List<String>) -> Unit): () -> Unit {
@@ -31,7 +34,7 @@ internal class SoftApClientWatcher(private val context: Context) {
         val iwmClass = Class.forName("android.net.wifi.IWifiManager")
         val iwm = Class.forName("android.net.wifi.IWifiManager\$Stub")
             .getMethod("asInterface", IBinder::class.java)
-            .invoke(null, ShizukuBinderWrapper(raw))
+            .invoke(null, wrap(raw))
 
         val ctor = WifiManager::class.java.declaredConstructors
             .filter { c -> c.parameterTypes.any { it == iwmClass } }

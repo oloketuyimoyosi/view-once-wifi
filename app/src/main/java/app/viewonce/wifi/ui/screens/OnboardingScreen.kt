@@ -206,8 +206,8 @@ private fun AccessStep(vm: MainViewModel, onNext: () -> Unit) {
                         IconBadge(Icons.Rounded.AdminPanelSettings)
                         Spacer(Modifier.width(14.dp))
                         Column(Modifier.weight(1f)) {
-                            Text("Full control with Shizuku", style = MaterialTheme.typography.titleMedium)
-                            Text("Recommended · no root", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
+                            Text("Full control", style = MaterialTheme.typography.titleMedium)
+                            Text("Recommended · no root · nothing else to install", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
                         }
                         ShizukuStatusPill(status)
                     }
@@ -229,7 +229,7 @@ private fun AccessStep(vm: MainViewModel, onNext: () -> Unit) {
                     Column(Modifier.weight(1f)) {
                         Text("Manual mode", style = MaterialTheme.typography.titleMedium)
                         Text(
-                            "Works on any phone. We give you the details to paste into hotspot settings and remind you to switch back.",
+                            "Last resort. You change your hotspot name and password by hand and must change them back yourself.",
                             style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
@@ -253,11 +253,11 @@ private fun AccessStep(vm: MainViewModel, onNext: () -> Unit) {
         }
         val canContinue = !shizukuSelected || status == ShizukuStatus.READY
         Button(
-            onClick = { if (canContinue) onNext() else vm.setBackend(ManualBackend.ID).also { onNext() } },
+            onClick = onNext,
             modifier = Modifier.fillMaxWidth().height(60.dp),
             shape = RoundedCornerShape(20.dp),
         ) {
-            Text(if (canContinue) "Continue" else "Continue in manual mode for now", style = MaterialTheme.typography.titleMedium)
+            Text(if (canContinue) "Continue" else "Set up later", style = MaterialTheme.typography.titleMedium)
         }
         Spacer(Modifier.height(12.dp))
     }
@@ -279,8 +279,8 @@ fun ShizukuSetupGuide(vm: MainViewModel, status: ShizukuStatus) {
     val context = LocalContext.current
     Column(Modifier.padding(top = 16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         if (status == ShizukuStatus.NEEDS_PERMISSION) {
-            Text("Shizuku is running. Allow View-Once Wi-Fi to use it:", style = MaterialTheme.typography.bodyMedium)
-            // Goes through setup, which handles phones that hide Shizuku's pop-up (HyperOS/MIUI).
+            Text("Almost there. Finish setup to switch full control on:", style = MaterialTheme.typography.bodyMedium)
+            // Setup starts the built-in helper; it also handles a Shizuku install that still needs access.
             Button(onClick = { vm.openSetup(); vm.runSetup() }, shape = RoundedCornerShape(14.dp)) {
                 Icon(Icons.Rounded.Lock, null); Spacer(Modifier.width(8.dp)); Text("Allow access")
             }
@@ -295,25 +295,18 @@ fun ShizukuSetupGuide(vm: MainViewModel, status: ShizukuStatus) {
             Text("Set up automatically", style = MaterialTheme.typography.titleSmall)
         }
         Text(
-            "We pair with Wireless debugging and start Shizuku for you. You only type a 6-digit code once.",
+            "We pair with Wireless debugging and start View-Once Wi-Fi's built-in helper. No other app needed. You only type a 6-digit code once.",
             style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
         var manual by remember { mutableStateOf(false) }
-        TextButton(onClick = { manual = !manual }) { Text(if (manual) "Hide manual steps" else "Set up manually instead") }
+        TextButton(onClick = { manual = !manual }) { Text(if (manual) "Hide other ways" else "Other ways to set up") }
         if (!manual) return@Column
-        NumberedStep(1, "Install Shizuku (free) and open it.") {
-            OutlinedButton(onClick = { SystemIntents.openShizuku(context) }, shape = RoundedCornerShape(14.dp)) {
-                Icon(Icons.Rounded.Download, null, Modifier.size(18.dp)); Spacer(Modifier.width(8.dp)); Text("Get / open Shizuku")
-            }
-        }
-        NumberedStep(2, "Connect to any Wi-Fi network. Wireless debugging needs one.")
-        NumberedStep(3, "Developer options → Wireless debugging → On.") {
+        NumberedStep(1, "Have a computer? Turn on USB debugging, plug in, and run the command shown in Settings → “Start from a PC”. No Wi-Fi needed.") {
             TextButton(onClick = { SystemIntents.openDeveloperOptions(context) }) { Text("Open developer options") }
         }
-        NumberedStep(4, "In Shizuku tap “Pair”, enter the pairing code, then tap “Start”.")
-        NumberedStep(5, "Come back here and allow access.")
+        NumberedStep(2, "Already use Shizuku? Start it as usual and allow View-Once Wi-Fi when asked. It works too, but isn't needed.")
         Text(
-            "After a reboot, open Shizuku and tap Start again. Have a PC? You can also start it over USB — see Settings → Help.",
+            "Wireless debugging is in Developer options (Pixel, Samsung: under “Debugging”). It needs Wi-Fi and Android 11 or newer.",
             style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
         OutlinedButton(onClick = { vm.refreshShizuku() }, shape = RoundedCornerShape(14.dp)) { Text("Check again") }

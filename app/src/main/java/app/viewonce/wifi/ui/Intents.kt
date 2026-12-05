@@ -62,6 +62,16 @@ object SystemIntents {
         }
     }
 
+    /** This app's own App info page (Autostart, Battery "No restrictions"). */
+    fun openAppInfo(context: Context) {
+        runCatching {
+            context.startActivity(
+                Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}"))
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            )
+        }
+    }
+
     /** MIUI/HyperOS "Other permissions" page for Shizuku (pop-ups while in background). */
     fun openShizukuPopupPermission(context: Context) {
         val candidates = listOf(

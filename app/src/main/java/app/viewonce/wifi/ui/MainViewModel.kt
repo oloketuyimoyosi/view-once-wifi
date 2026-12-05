@@ -10,6 +10,7 @@ import app.viewonce.wifi.hotspot.FakeBackend
 import app.viewonce.wifi.hotspot.HotspotConfig
 import app.viewonce.wifi.hotspot.ManualBackend
 import app.viewonce.wifi.hotspot.Security
+import app.viewonce.wifi.engine.Engine
 import app.viewonce.wifi.hotspot.shizuku.ShizukuBackend
 import app.viewonce.wifi.hotspot.shizuku.ShizukuStatus
 import app.viewonce.wifi.service.SessionService
@@ -56,6 +57,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private val permissionListener = Shizuku.OnRequestPermissionResultListener { _, _ -> refreshShizuku() }
     private val binderListener = Shizuku.OnBinderReceivedListener { refreshShizuku() }
     private val deadListener = Shizuku.OnBinderDeadListener { refreshShizuku() }
+    private val engineListener: () -> Unit = { refreshShizuku() }
 
     init {
         runCatching {
@@ -63,6 +65,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             Shizuku.addBinderReceivedListenerSticky(binderListener)
             Shizuku.addBinderDeadListener(deadListener)
         }
+        Engine.addReadyListener(engineListener)
+        Engine.addDeadListener(engineListener)
         reloadStored()
     }
 
@@ -72,6 +76,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             Shizuku.removeBinderReceivedListener(binderListener)
             Shizuku.removeBinderDeadListener(deadListener)
         }
+        Engine.removeReadyListener(engineListener)
+        Engine.removeDeadListener(engineListener)
     }
 
     fun reloadStored() = viewModelScope.launch {
@@ -101,7 +107,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun effectiveBackendName(s: AppSettings, status: ShizukuStatus): String = when (s.backendPreference) {
         FakeBackend.ID -> "Demo mode"
         ManualBackend.ID -> "Manual mode"
-        else -> if (status == ShizukuStatus.READY) "Shizuku · full control" else "Manual mode"
+        else -> if (status == ShizukuStatus.READY) "Full control" else "Full control · off"
     }
 
     fun isFullControl(s: AppSettings, status: ShizukuStatus) =

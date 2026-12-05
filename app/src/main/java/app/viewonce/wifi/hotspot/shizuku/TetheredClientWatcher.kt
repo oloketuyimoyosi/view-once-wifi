@@ -5,7 +5,6 @@ import android.os.Build
 import android.os.IBinder
 import android.util.Log
 import org.lsposed.hiddenapibypass.HiddenApiBypass
-import rikka.shizuku.ShizukuBinderWrapper
 import rikka.shizuku.SystemServiceHelper
 import java.lang.reflect.Proxy
 import java.util.concurrent.Executor
@@ -17,7 +16,11 @@ import java.util.function.Supplier
  * wrapped by Shizuku, so the client list (only given to NETWORK_SETTINGS holders) is delivered.
  * TetheringEventCallback is a system-API *interface*, so a java.lang.reflect.Proxy implements it.
  */
-internal class TetheredClientWatcher(private val context: Context) {
+internal class TetheredClientWatcher(
+    private val context: Context,
+    /** Wraps a system binder so calls carry the engine/Shizuku identity. */
+    private val wrap: (IBinder) -> IBinder,
+) {
 
     /**
      * [onNames] receives lowercase MAC -> hostname; [onWifiIface] the Wi-Fi tethering interface
@@ -32,7 +35,7 @@ internal class TetheredClientWatcher(private val context: Context) {
 
         val tmClass = Class.forName("android.net.TetheringManager")
         val supplier = Supplier<IBinder> {
-            ShizukuBinderWrapper(SystemServiceHelper.getSystemService("tethering") ?: error("tethering service not found"))
+            wrap(SystemServiceHelper.getSystemService("tethering") ?: error("tethering service not found"))
         }
         val ctor = tmClass.getDeclaredConstructor(Context::class.java, Supplier::class.java).apply { isAccessible = true }
         val tm = ctor.newInstance(context, supplier)
