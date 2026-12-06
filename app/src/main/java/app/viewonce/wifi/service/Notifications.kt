@@ -5,6 +5,7 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.provider.Settings
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import app.viewonce.wifi.R
@@ -93,24 +94,43 @@ object Notifications {
     /** Full control (built-in helper or Shizuku) stopped. [autoRestart]: we'll restart it ourselves as soon as any Wi-Fi is around. */
     @android.annotation.SuppressLint("MissingPermission")
     fun shizukuStopped(context: Context, autoRestart: Boolean) {
-        val text = if (autoRestart) {
-            "No action needed: it restarts by itself the next time your phone joins any Wi-Fi " +
-                "(even a friend's hotspot for a few seconds). Until then, sharing waits so your hotspot isn't touched."
-        } else {
-            "Join any Wi-Fi for a moment (a friend's hotspot works) and tap here to restart it, " +
-                "or start it from a PC over USB. Until then, sharing waits so your hotspot isn't touched."
+        // On some phones (e.g. Tecno/HiOS) switching USB debugging off stops adbd and, with it,
+        // every process it started, our helper included. No app can prevent that without root,
+        // so say what happened instead of a generic message.
+        val usbDebuggingOff = runCatching {
+            Settings.Global.getInt(context.contentResolver, Settings.Global.ADB_ENABLED, 1) == 0
+        }.getOrDefault(false)
+        val title = if (usbDebuggingOff) "USB debugging was turned off" else "Full control switched off"
+        val text = when {
+            usbDebuggingOff && autoRestart ->
+                "This phone stops full control when USB debugging is off. Switch it back on before sharing; " +
+                    "full control comes back by itself within a few seconds. Until then, sharing waits so your hotspot isn't touched."
+            usbDebuggingOff ->
+                "This phone stops full control when USB debugging is off. Switch it back on, then tap “Set up” in " +
+                    "View-Once Wi-Fi. Until then, sharing waits so your hotspot isn't touched."
+            autoRestart ->
+                "No action needed: it restarts by itself the next time your phone joins any Wi-Fi " +
+                    "(even a friend's hotspot for a few seconds). Until then, sharing waits so your hotspot isn't touched."
+            else ->
+                "Join any Wi-Fi for a moment (a friend's hotspot works) and tap here to restart it, " +
+                    "or start it from a PC over USB. Until then, sharing waits so your hotspot isn't touched."
         }
-        val open = PendingIntent.getActivity(
-            context, 40,
+        // USB debugging off: open Developer options (where its switch is); otherwise open setup.
+        val target = if (usbDebuggingOff) {
+            Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        } else {
             Intent(context, MainActivity::class.java)
                 .putExtra(EXTRA_OPEN_SETUP, true)
-                .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP),
+                .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+        }
+        val open = PendingIntent.getActivity(
+            context, 40, target,
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
         val n = NotificationCompat.Builder(context, CHANNEL_ALERTS)
             .setSmallIcon(R.drawable.ic_notification)
             .setColor(0xFFD88A00.toInt())
-            .setContentTitle("Full control switched off")
+            .setContentTitle(title)
             .setContentText(text)
             .setStyle(NotificationCompat.BigTextStyle().bigText(text))
             .setPriority(NotificationCompat.PRIORITY_DEFAULT)
