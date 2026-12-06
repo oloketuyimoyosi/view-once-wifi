@@ -97,8 +97,12 @@ binder to the app's `EngineProvider` (exported, guarded by `INTERACT_ACROSS_USER
 shell/root) and re-sends it whenever the app process restarts. The app wraps system-service binders
 (`EngineBinderWrapper`, like `ShizukuBinderWrapper`), so every privileged call above works unchanged.
 The engine only accepts calls from the app's UID, and quits when the app is uninstalled. It is detached
-(`setsid`, SIGHUP ignored), so it keeps running when Wi-Fi or Wireless debugging goes off,
-until the phone restarts. If Shizuku is already running with access, setup starts the engine through it.
+(`setsid`, SIGHUP ignored). It still lives only as long as the phone's ADB service (adbd): init
+stops adbd, and every process it started, once both USB debugging and Wireless debugging are off.
+Wireless debugging switches off whenever Wi-Fi drops, so **keep USB debugging on** to keep full
+control with Wi-Fi off. On some phones (Redmi 10C, Tecno) even switching USB debugging on or off
+restarts adbd (`sys.usb.config=none` → `stop adbd`), which stops the engine; it comes back by itself
+the next time the phone is on Wi-Fi. No app can avoid this without root (Shizuku has the same limit). If Shizuku is already running with access, setup starts the engine through it.
 PC start: `adb shell sh /sdcard/Android/data/app.viewonce.wifi/files/start.sh` (Settings → Start from a PC).
 
 **One-tap setup, older Shizuku route** (`setup/`, used only if the engine can't start and Shizuku is installed): the app pairs with the phone's *own* Wireless debugging using
@@ -148,7 +152,8 @@ is a random per-install UUID; nothing else (no names, networks or passwords) is 
 
 **No Wi-Fi?** Wireless debugging only runs on a real Wi-Fi network (the phone's own hotspot doesn't
 count, and persistent `adb tcpip` / loopback-only adbd are refused by SELinux without root, verified on
-a Redmi 10C). Once started, Shizuku keeps working on mobile data until a reboot. The app alerts when
+a Redmi 10C). Once started, the helper keeps working on mobile data until a reboot as long as USB
+debugging is on (see above). The app alerts when
 Shizuku stops and restarts it automatically (JobScheduler, unmetered network) the next time the phone
 joins *any* Wi-Fi. Without Wi-Fi: `adb shell sh /sdcard/Android/data/app.viewonce.wifi/files/start.sh`
 starts the built-in engine over USB (the `tools/` scripts still start Shizuku for Shizuku users); a second Android phone with a USB-OTG cable and an ADB app works too.

@@ -44,6 +44,8 @@ sealed interface SetupState {
     data object NeedsDeveloperOptions : SetupState
     data object NeedsShizukuApp : SetupState
     data object NeedsWifi : SetupState
+    /** Already paired, but Wireless debugging isn't answering (it switches off whenever Wi-Fi drops). No new code needed. */
+    data object NeedsWirelessDebugging : SetupState
     /** One-time pairing. [portFound]: the "Pair with code" dialog is open and was found. */
     data class WaitingForPairingCode(val portFound: Boolean, val error: String? = null) : SetupState
     /** Shizuku is running but hasn't let us in yet (HyperOS often hides its "Allow" pop-up). */
@@ -65,6 +67,7 @@ class ShizukuAutoSetup(private val context: Context, private val scope: Coroutin
     private var job: Job? = null
     private var mdns: AdbMdns? = null
     @Volatile private var pairingPort = -1
+    @Volatile private var pairAgainRequested = false
     private val codes = Channel<String>(Channel.CONFLATED)
 
     val isRunning get() = job?.isActive == true
@@ -93,6 +96,9 @@ class ShizukuAutoSetup(private val context: Context, private val scope: Coroutin
 
     fun reset() { if (!isRunning) _state.value = SetupState.Idle }
 
+    /** The user wants to pair again with a new code (e.g. they removed us from "Paired devices"). */
+    fun pairAgain() { pairAgainRequested = true }
+
     fun submitCode(raw: String) {
         val code = raw.filter { it.isDigit() }
         if (code.length == 6) codes.trySend(code)
@@ -106,7 +112,11 @@ class ShizukuAutoSetup(private val context: Context, private val scope: Coroutin
         if (!devOptionsOn() || !wifiConnected()) return false
         enableWirelessDebuggingIfAllowed()
         val m = AdbManager.get(context)
-        if (!tryConnect(m, 20_000)) return false
+        if (!tryConnect(m, 20_000)) {
+            // The switch may read "on" while its service is stopped: restart it once and retry.
+            restartWirelessDebugging()
+            if (!tryConnect(m, 20_000)) return false
+        }
         startEngineOver(m)
         if (Engine.awaitReady(ENGINE_WAIT_MS)) return true
         // Fall back to Shizuku only for people who use it and had already allowed us.
@@ -134,7 +144,10 @@ class ShizukuAutoSetup(private val context: Context, private val scope: Coroutin
         enableWirelessDebuggingIfAllowed()
         val m = AdbManager.get(context)
         _state.value = SetupState.Working("Connecting to Wireless debugging")
-        if (!tryConnect(m, 8_000)) {
+        // Already paired? Then a failed connection means Wireless debugging is off (or still
+        // starting), not that pairing is gone: wait for it rather than asking for a new code.
+        val connected = tryConnect(m, 8_000) || (isPaired && waitForWirelessDebugging(m))
+        if (!connected) {
             pairOnce(m)
             _state.value = SetupState.Working("Connecting to Wireless debugging")
             if (!tryConnect(m, 20_000)) {
@@ -237,6 +250,31 @@ class ShizukuAutoSetup(private val context: Context, private val scope: Coroutin
         EngineStarter.writePcScript(context)
     }
 
+    /**
+     * We're paired, but Wireless debugging didn't answer. Waits (up to 15 min) for the user to
+     * switch it on, retrying every few seconds. Returns true once connected, false if a new
+     * pairing is needed (the user asked for it, or the phone no longer trusts our key).
+     */
+    private suspend fun waitForWirelessDebugging(m: AdbManager): Boolean {
+        pairAgainRequested = false
+        DiagLog.log("Setup", "paired, but Wireless debugging didn't answer; waiting for it (no new code)")
+        _state.value = SetupState.NeedsWirelessDebugging
+        // The switch can read "on" while its service is stopped (e.g. after USB debugging was
+        // turned off): switching it off and on again starts it.
+        restartWirelessDebugging()
+        val deadline = System.currentTimeMillis() + 15 * 60_000L
+        while (System.currentTimeMillis() < deadline) {
+            if (pairAgainRequested || !isPaired) {
+                DiagLog.log("Setup", if (pairAgainRequested) "user chose to pair again" else "phone no longer trusts our key; pairing again")
+                return false
+            }
+            enableWirelessDebuggingIfAllowed()
+            if (wifiConnected() && tryConnect(m, 5_000)) return true
+            delay(2_000)
+        }
+        error("Wireless debugging is still off. Switch it on in Developer options, then tap Try again.")
+    }
+
     private suspend fun pairOnce(m: AdbManager) {
         startMdns()
         _state.value = SetupState.WaitingForPairingCode(pairingPort > 0)
@@ -288,6 +326,9 @@ class ShizukuAutoSetup(private val context: Context, private val scope: Coroutin
         val viaMdns = try {
             m.connectTls(context, timeoutMs)
         } catch (e: AdbPairingRequiredException) {
+            // Wireless debugging answered but refused our key (we were removed from "Paired devices").
+            runCatching { m.disconnect() }
+            prefs.edit().putBoolean("paired", false).apply()
             return false
         } catch (t: Throwable) {
             Log.i(TAG, "connect failed: ${t.message}")
@@ -305,29 +346,43 @@ class ShizukuAutoSetup(private val context: Context, private val scope: Coroutin
         return true
     }
 
-    /** Finds Wireless debugging's TLS port on 127.0.0.1 and connects to it. */
+    /**
+     * Finds Wireless debugging's TLS port on 127.0.0.1 and connects to it. Phones can have dozens
+     * of open local ports, so each is first asked a quick ADB "hello" and only ports that answer
+     * like adbd are tried (a full connection attempt on a wrong port can hang for seconds).
+     */
     private fun connectByPortScan(m: AdbManager): Boolean {
-        val open = openLocalPorts()
-        DiagLog.log("Setup", "mDNS gave no port; local scan found ${open.size} open: ${open.take(8)}")
-        if (open.isEmpty()) return false
         val last = prefs.getInt(KEY_ADB_PORT, -1)
-        val ordered = (if (last in open) listOf(last) else emptyList()) + open.filter { it != last }
-        for (port in ordered.take(MAX_PORTS_TO_TRY)) {
-            try {
-                if (m.connect(LOCALHOST, port)) {
-                    prefs.edit().putInt(KEY_ADB_PORT, port).apply()
-                    DiagLog.log("Setup", "connected to Wireless debugging on port $port (scan)")
-                    return true
-                }
-            } catch (e: AdbPairingRequiredException) {
-                // That's adbd, but it doesn't trust our key (pairing was reset): pair again.
-                runCatching { m.disconnect() }
-                prefs.edit().putBoolean("paired", false).apply()
-                return false
-            } catch (t: Throwable) {
-                Log.i(TAG, "port $port isn't Wireless debugging: ${t.message}")
-                runCatching { m.disconnect() }
+        val lastAnswers = last > 0 && AdbProbe.looksLikeAdbd(LOCALHOST, last)
+        if (lastAnswers && connectToPort(m, last)) return true
+        if (!isPaired) return false // the last port refused our key: pairing needed
+        val open = openLocalPorts().filter { it != last || !lastAnswers }
+        val adb = AdbProbe.filterAdbd(LOCALHOST, open)
+        DiagLog.log("Setup", "mDNS gave no port; local scan found ${open.size} open, ${adb.size} answer like Wireless debugging: ${adb.take(6)}")
+        for (port in adb.take(MAX_PORTS_TO_TRY)) {
+            if (connectToPort(m, port)) return true
+            if (!isPaired) return false
+        }
+        return false
+    }
+
+    /** Connects to adbd on [port]. On "pairing required" marks us unpaired and returns false. */
+    private fun connectToPort(m: AdbManager, port: Int): Boolean {
+        try {
+            if (m.connect(LOCALHOST, port)) {
+                prefs.edit().putInt(KEY_ADB_PORT, port).apply()
+                DiagLog.log("Setup", "connected to Wireless debugging on port $port (scan)")
+                return true
             }
+        } catch (e: AdbPairingRequiredException) {
+            // That's adbd, but it doesn't trust our key (pairing was reset): pair again.
+            DiagLog.log("Setup", "Wireless debugging on port $port refused our key")
+            runCatching { m.disconnect() }
+            prefs.edit().putBoolean("paired", false).apply()
+            return false
+        } catch (t: Throwable) {
+            Log.i(TAG, "port $port isn't Wireless debugging: ${t.message}")
+            runCatching { m.disconnect() }
         }
         return false
     }
@@ -407,6 +462,24 @@ class ShizukuAutoSetup(private val context: Context, private val scope: Coroutin
         if (!canWriteSecureSettings()) return
         runCatching { Settings.Global.putInt(context.contentResolver, "adb_wifi_enabled", 1) }
             .onFailure { Log.w(TAG, "couldn't enable wireless debugging", it) }
+    }
+
+    /**
+     * Switches Wireless debugging off and on (only if we may, and only on Wi-Fi). Needed when the
+     * switch still reads "on" but its service was stopped, e.g. after USB debugging was turned off
+     * on phones that stop debugging altogether when USB debugging changes.
+     */
+    private suspend fun restartWirelessDebugging() {
+        if (!canWriteSecureSettings() || !wifiConnected()) return
+        runCatching {
+            val cr = context.contentResolver
+            if (Settings.Global.getInt(cr, "adb_wifi_enabled", 0) == 1) {
+                Settings.Global.putInt(cr, "adb_wifi_enabled", 0)
+                delay(1_500)
+            }
+            Settings.Global.putInt(cr, "adb_wifi_enabled", 1)
+            delay(1_500)
+        }.onFailure { Log.w(TAG, "couldn't restart wireless debugging", it) }
     }
 
     fun isXiaomi(): Boolean = listOf(Build.MANUFACTURER, Build.BRAND).any {

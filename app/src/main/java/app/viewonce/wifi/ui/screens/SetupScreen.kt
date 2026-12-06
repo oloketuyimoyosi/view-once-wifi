@@ -59,6 +59,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -129,6 +130,10 @@ fun SetupScreen(vm: MainViewModel) {
                         "Get Shizuku",
                     ) { SystemIntents.openShizuku(context) }
                     SetupState.NeedsWifi -> NoWifiOptions(onWifi = { SystemIntents.openWifiSettings(context) })
+                    SetupState.NeedsWirelessDebugging -> WirelessDebuggingOff(
+                        onOpen = { SystemIntents.openWirelessDebugging(context) },
+                        onPairAgain = vm::pairAgain,
+                    )
                     is SetupState.WaitingForPairingCode -> Pairing(s, onOpen = { SystemIntents.openWirelessDebugging(context) }, onCode = vm::submitPairingCode)
                     is SetupState.NeedsShizukuPermission -> AllowInShizuku(
                         s.xiaomi,
@@ -146,7 +151,8 @@ fun SetupScreen(vm: MainViewModel) {
             when (state) {
                 SetupState.Idle -> HeroButton("SET UP AUTOMATICALLY", Icons.Rounded.AutoFixHigh, onClick = startSetup)
                 is SetupState.Done -> HeroButton("CONTINUE", Icons.Rounded.CheckCircle, onClick = vm::closeSetup)
-                is SetupState.Working, is SetupState.WaitingForPairingCode, is SetupState.NeedsShizukuPermission ->
+                is SetupState.Working, is SetupState.WaitingForPairingCode, is SetupState.NeedsShizukuPermission,
+                SetupState.NeedsWirelessDebugging ->
                     TextButton(onClick = vm::cancelSetup, modifier = Modifier.fillMaxWidth()) { Text("Cancel") }
                 else -> HeroButton("TRY AGAIN", Icons.Rounded.Refresh, onClick = startSetup)
             }
@@ -173,6 +179,7 @@ private fun Intro() {
         CheckRow(Icons.Rounded.PhoneAndroid, "Developer options on", "We'll show you how if not")
         CheckRow(Icons.Rounded.Wifi, "Connected to Wi-Fi", "Needed once for Wireless debugging")
         CheckRow(Icons.Rounded.Key, "Type the pairing code once", "After a restart, full control comes back on its own")
+        CheckRow(Icons.Rounded.Usb, "USB debugging on", "Keeps full control running when Wi-Fi is off. On many phones it stops without it")
     }
 }
 
@@ -257,6 +264,69 @@ private fun Blocker(icon: ImageVector, title: String, body: String, action: Stri
     }
 }
 
+/** Already paired: only Wireless debugging needs switching on again. No code. */
+@Composable
+private fun WirelessDebuggingOff(onOpen: () -> Unit, onPairAgain: () -> Unit) {
+    Column(Modifier.fillMaxWidth().padding(top = 16.dp)) {
+        Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+            IconBadge(Icons.Rounded.Wifi, tint = AppTheme.extra.warning, size = 88.dp)
+        }
+        Spacer(Modifier.height(16.dp))
+        Text("Switch Wireless debugging back on", style = MaterialTheme.typography.headlineSmall)
+        Spacer(Modifier.height(6.dp))
+        Text(
+            "You're already paired, so no code is needed. Your phone switches Wireless debugging off whenever Wi-Fi drops. Switch it on again and setup carries on by itself.",
+            style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Spacer(Modifier.height(18.dp))
+        Column(verticalArrangement = Arrangement.spacedBy(18.dp)) {
+            NumberedStep(1, "Make sure you're on Wi-Fi.")
+            NumberedStep(2, "Open Wireless debugging and switch it on. If it's already on, switch it off and on again.") {
+                OutlinedButton(onClick = onOpen, shape = RoundedCornerShape(14.dp)) { Text("Open Wireless debugging") }
+            }
+            NumberedStep(3, "Come back here. There's no need to tap anything else.")
+        }
+        Spacer(Modifier.height(16.dp))
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+            Spacer(Modifier.width(10.dp))
+            Text("Looking for Wireless debugging…", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        Spacer(Modifier.height(20.dp))
+        Text(
+            "Removed View-Once Wi-Fi from “Paired devices”? Then pair again with a new code.",
+            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        TextButton(onClick = onPairAgain) { Text("Pair again with a code") }
+    }
+}
+
+/** Shown when USB debugging is off: on many phones full control then stops whenever Wi-Fi goes off. */
+@Composable
+private fun UsbDebuggingTip() {
+    val context = LocalContext.current
+    val usbOn = remember {
+        android.provider.Settings.Global.getInt(context.contentResolver, android.provider.Settings.Global.ADB_ENABLED, 0) == 1
+    }
+    if (usbOn) return
+    Surface(shape = RoundedCornerShape(20.dp), color = AppTheme.extra.warning.copy(alpha = 0.14f), modifier = Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(16.dp)) {
+            Text("Turn on USB debugging too", style = MaterialTheme.typography.titleSmall)
+            Spacer(Modifier.height(4.dp))
+            Text(
+                "On many phones (Xiaomi, Redmi, Tecno and others), full control stops when Wi-Fi goes off unless USB debugging is on. " +
+                    "It's in Developer options, just above Wireless debugging. Android shows a warning when you switch it on; that's normal. " +
+                    "Some banking apps won't open while it's on. Switch it off when you need them, and full control comes back by itself the next time you're on Wi-Fi.",
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Spacer(Modifier.height(10.dp))
+            OutlinedButton(onClick = { SystemIntents.openDeveloperOptions(context) }, shape = RoundedCornerShape(14.dp)) {
+                Text("Open Developer options")
+            }
+        }
+    }
+}
+
 @Composable
 private fun Pairing(s: SetupState.WaitingForPairingCode, onOpen: () -> Unit, onCode: (String) -> Unit) {
     var code by rememberSaveable { mutableStateOf("") }
@@ -269,7 +339,8 @@ private fun Pairing(s: SetupState.WaitingForPairingCode, onOpen: () -> Unit, onC
         )
         Spacer(Modifier.height(20.dp))
         Column(verticalArrangement = Arrangement.spacedBy(18.dp)) {
-            NumberedStep(1, "Tap “Wireless debugging” and switch it on.") {
+            NumberedStep(1, "Switch on “USB debugging” and accept Android's warning. On many phones, full control stops whenever Wi-Fi goes off unless it's on.")
+            NumberedStep(2, "Tap “Wireless debugging” and switch it on.") {
                 OutlinedButton(onClick = onOpen, shape = RoundedCornerShape(14.dp)) { Text("Open Wireless debugging") }
                 Spacer(Modifier.height(6.dp))
                 Text(
@@ -277,8 +348,8 @@ private fun Pairing(s: SetupState.WaitingForPairingCode, onOpen: () -> Unit, onC
                     style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
-            NumberedStep(2, "Tap “Pair device with pairing code”. A box with a 6-digit code appears. Keep it open.")
-            NumberedStep(3, "Pull down your notifications and type the code into “Enter the Wireless debugging code” from View-Once Wi-Fi.") {
+            NumberedStep(3, "Tap “Pair device with pairing code”. A box with a 6-digit code appears. Keep it open.")
+            NumberedStep(4, "Pull down your notifications and type the code into “Enter the Wireless debugging code” from View-Once Wi-Fi.") {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Icon(Icons.Rounded.NotificationsActive, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(6.dp))
@@ -339,10 +410,12 @@ private fun Finished(message: String) {
         Text(message, style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center)
         Spacer(Modifier.height(12.dp))
         Text(
-            "Full control now works on mobile data, even with Wi-Fi off, until your phone restarts. After a restart it comes back by itself the next time you're on any Wi-Fi.",
+            "Full control keeps working on mobile data until your phone restarts, as long as USB debugging stays on. If it stops, it comes back by itself the next time you're on any Wi-Fi.",
             style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center,
         )
         Spacer(Modifier.height(20.dp))
+        UsbDebuggingTip()
+        Spacer(Modifier.height(12.dp))
         KeepAliveTip()
     }
 }
@@ -379,7 +452,7 @@ private fun NoWifiOptions(onWifi: () -> Unit) {
         Text("Join any Wi-Fi for a few seconds", style = MaterialTheme.typography.headlineSmall, textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth())
         Spacer(Modifier.height(8.dp))
         Text(
-            "Android only allows starting the helper over Wi-Fi. It's needed for about 10 seconds, only after a restart. After that, everything works on mobile data.",
+            "Android only allows starting the helper over Wi-Fi. It's needed for about 10 seconds, only after a restart. After that, it keeps working on mobile data as long as USB debugging is on.",
             style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center,
         )
         Spacer(Modifier.height(18.dp))

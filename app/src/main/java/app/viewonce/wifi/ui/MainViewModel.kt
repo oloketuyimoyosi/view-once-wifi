@@ -165,6 +165,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun askShizuku() = g.shizukuSetup.askShizuku()
     fun cancelSetup() = g.shizukuSetup.cancel()
     fun submitPairingCode(code: String) = g.shizukuSetup.submitCode(code)
+    fun pairAgain() = g.shizukuSetup.pairAgain()
     fun closeSetup() {
         g.shizukuSetup.cancel()
         _showSetup.value = false

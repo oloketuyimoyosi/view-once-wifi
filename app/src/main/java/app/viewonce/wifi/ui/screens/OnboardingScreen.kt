@@ -295,7 +295,7 @@ fun ShizukuSetupGuide(vm: MainViewModel, status: ShizukuStatus) {
             Text("Set up automatically", style = MaterialTheme.typography.titleSmall)
         }
         Text(
-            "We pair with Wireless debugging and start View-Once Wi-Fi's built-in helper. No other app needed. You only type a 6-digit code once.",
+            "We pair with Wireless debugging and start View-Once Wi-Fi's built-in helper. No other app needed. You only type a 6-digit code once. Keep USB debugging on too, so full control keeps running when Wi-Fi is off.",
             style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
         var manual by remember { mutableStateOf(false) }
