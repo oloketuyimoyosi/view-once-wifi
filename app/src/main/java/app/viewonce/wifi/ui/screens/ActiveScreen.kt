@@ -96,19 +96,17 @@ import app.viewonce.wifi.ui.theme.AppTheme
 import app.viewonce.wifi.ui.theme.MonoCredential
 import kotlinx.coroutines.delay
 
-/** Keeps the screen on and at full brightness while the QR is visible. */
+/**
+ * Keeps the screen on while the QR is visible. Brightness is left as the user set it: forcing it
+ * to maximum for a whole session was uncomfortable, and QR codes scan fine at normal brightness.
+ */
 @Composable
-fun KeepScreenBright() {
+fun KeepScreenOn() {
     val activity = LocalContext.current as? Activity ?: return
     DisposableEffect(activity) {
         val w = activity.window
-        val previous = w.attributes.screenBrightness
         w.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        w.attributes = w.attributes.apply { screenBrightness = 1f }
-        onDispose {
-            w.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-            w.attributes = w.attributes.apply { screenBrightness = previous }
-        }
+        onDispose { w.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
     }
 }
 
@@ -129,7 +127,7 @@ fun ActiveScreen(vm: MainViewModel) {
     val now = rememberNow()
     val snackbar = remember { SnackbarHostState() }
 
-    KeepScreenBright()
+    KeepScreenOn()
     val nicknames by vm.nicknames.collectAsStateWithLifecycle()
     var renaming by remember { mutableStateOf<String?>(null) }
     renaming?.let { mac ->

@@ -80,7 +80,7 @@ fun ManualSetupScreen(vm: MainViewModel) {
     val live = host as? HostState.Live ?: return
     val s = live.session
     val context = LocalContext.current
-    KeepScreenBright()
+    KeepScreenOn()
     Column(Modifier.fillMaxSize().statusBarsPadding()) {
         Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(horizontal = 24.dp)) {
             Spacer(Modifier.height(20.dp))
